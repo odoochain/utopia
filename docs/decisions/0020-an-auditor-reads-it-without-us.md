@@ -1,6 +1,6 @@
 # 0020 · An auditor reads it without us
 
-- **Status**: Implemented · revised 2026-09-25 (#902) · open: SPARQL (#308)
+- **Status**: Implemented · revised 2026-10-23 (#1345) · revised 2026-12-09 (#1585) · open: SPARQL (#308)
 - **Written**: 2026-09-05 (conventions in the [README](README.md))
 - **Related**: [0001](0001-ontology-import-and-governance.md) kept the imported file verbatim and projected what today's consumers can use — this is the first consumer pointing the other way. [0015](0015-recording-a-sentence-is-not-asserting-a-fact.md) and [0019](0019-the-second-clock-can-be-rewound.md) are what makes the export worth reading: the intervals and the lineage are the content, not the triples
 
@@ -29,11 +29,44 @@ shapes are not that boundary. MCP may return the same UUIDs alongside its prose
 so a caller can join an agent result to this export. The user-facing contract is
 documented in [Agents over MCP](../../web/src/docs/mcp.md#the-external-read-contract).
 
+**Revision 2026-10-23 ([#1345](https://github.com/deeplethe/utopia/issues/1345)).**
+`changes` and `entity_facts` accept a zero-based `offset`, defaulting to zero,
+and return `offset` and `next_offset` alongside their existing fields. A null
+`next_offset` means the page has no successor. Facts are paged after filtering;
+their separate names and derived conclusions keep their existing selection.
+Changes read one extra event to establish whether another page exists, while
+`limit_reached` continues to mean only that the returned page filled its limit.
+Both lists break time ties with ledger identities. Offsets describe the result
+of each call, not a retained snapshot: callers keep filters and time parameters
+unchanged, and a changing live result can move page boundaries.
+
+`find_entities` also returns `matched_entities` (the partial-name count, or null
+when lookup did not count that set) and `truncated`, carrying the existing text
+notice into structured output. It remains a ranked candidate lookup; a more
+specific name narrows a truncated result. These additions preserve the current
+fact fields; a compact fact representation is a separate proposal.
+
 Classes and relations that came in from an import **keep the IRI they came with**. A base built from the schema.org pack exports `schema:Organization`, not a Utopia mint of it, so the file lines up with the vocabulary the reader already has. That is the payoff for having stored `iri` on `entity_types` and `relation_types` since the first import.
 
 Everything else is minted under a base namespace: entities, documents, and one IRI per fact. Facts get their own IRI rather than blank nodes because a statement someone may have to cite has to be addressable, and because `supersedes` needs somewhere to point. A class or relation the ontology grew itself is minted from its **key** rather than its uuid — the key is what the base already uses as its identifier (`UNIQUE (kb_id, key)`, and it is what the extraction prompt and the API speak), so the file stays readable; a rename is the one event that moves such an IRI, and renaming a class is rarer than reading the export.
 
 The default namespace is a URN — `urn:utopia:kb:{kb_id}:entity:{uuid}` — and `?base=https://…/` overrides it for a deployment that publishes at a known address. The default is stable rather than dereferenceable, which is the right way round: two exports of the same base a year apart must line up, and a self-hosted deployment does not know its own public URL. Minting from the request's `Host` header would have made identity depend on which proxy the exporter came through.
+
+**Revision 2026-12-09 ([#1585](https://github.com/deeplethe/utopia/pull/1585)).**
+`GET /kbs/{id}/export` gains `?scope=ontology` (`all` is the default and
+unchanged). The ontology scope ends the stream after classes, relations and
+attributes, so a base's vocabulary can leave on its own — to seed another base
+through the existing OWL import, or to be read in external OWL tooling — without
+its documents and facts. The two integrity prechecks that guard facts are skipped
+for this scope, and the `kb.exported` audit row records which scope left. An
+attribute's internal datatype (`text`/`number`/`date`/`bool`) now lands as
+`rdfs:range` with an xsd IRI (`xsd:string`/`decimal`/`date`/`boolean`) **in both
+scopes** — the whole-ledger export gains one such triple per attribute, and for
+the ontology scope it is what keeps the constraint and re-imports into the same
+type. The full export remains not a backup format, as this record says under
+**What is not here**. The ontology page's import view gains an export card with
+the settings page's export visibility, closing the "A button" gap for this
+direction.
 
 ## Intervals ride on the statement, not the triple
 

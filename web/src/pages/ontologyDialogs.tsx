@@ -60,7 +60,7 @@ export function parentOptions(
   return out;
 }
 
-const toggleIn = (
+export const toggleIn = (
   set: React.Dispatch<React.SetStateAction<string[]>>,
   id: string,
 ) => set((v) => (v.includes(id) ? v.filter((x) => x !== id) : [...v, id]));
@@ -292,6 +292,7 @@ export function PropertyDialog({
   existing,
   allTypes,
   allRelations,
+  allAttributes,
   initialDomain,
   onClose,
   onSaved,
@@ -304,6 +305,9 @@ export function PropertyDialog({
   /** 本库的关系（不含属性）。逆与子属性的下拉从这里取——**属性不在其中**，
    *  它的宾语是字面值，反过来无从谈起 */
   allRelations: RelationTypeView[];
+  /** 本库的属性定义，「边上的属性」的候选。单独传进来：从前这个下拉在
+   *  allRelations 里筛 kind=attribute，而那里恰恰没有属性，于是永远是空的（#1519） */
+  allAttributes: RelationTypeView[];
   /** 从一个类出发新建关系时，domain 预填成那个类——**只影响初始值**，
    *  不是约束：下面照旧是个可编辑的 MultiSearchSelect，填错了随手改 */
   initialDomain: string | null;
@@ -477,8 +481,8 @@ export function PropertyDialog({
             <div className="mb-1 text-small text-ink-2">{S.ontology.qualifiers}</div>
             <MultiSearchSelect
               values={qualifiers}
-              options={allRelations
-                .filter((r) => r.kind === "attribute" && r.id !== existing?.id)
+              options={allAttributes
+                .filter((r) => r.id !== existing?.id)
                 .map((r) => ({ value: r.id, label: r.label, indent: 0 }))}
               onToggle={(id) => toggleIn(setQualifiers, id)}
               placeholder={S.ontology.searchTypes}
@@ -622,6 +626,10 @@ export function AttributeDialog({
   const [single, setSingle] = useState(existing?.functional ?? true);
   const [description, setDescription] = useState(existing?.description ?? "");
   const [host, setHost] = useState(typeId ?? "");
+  // 编辑模式下的挂靠类：属性可以从一个类换到另一个（后端 updateRelationType
+  // 本就收 domains，前端一直没给这一格）。多选保持与关系弹窗一致的交互，
+  // 但属性至少留一个类——清空会撞上 attr_needs_class。
+  const [domains, setDomains] = useState<string[]>(existing?.domains ?? []);
   const hostOpts = useMemo(() => parentOptions(allTypes, undefined), [allTypes]);
 
   const save = useMutation({
@@ -635,6 +643,7 @@ export function AttributeDialog({
             description,
             datatype,
             unit,
+            domains,
           })
         : api.createRelationType(kbId, {
             key,
@@ -672,7 +681,11 @@ export function AttributeDialog({
       closeLabel={S.ui.close}
       saveLabel={S.ontology.save}
       cancelLabel={S.ontology.cancel}
-      canSave={!!label.trim() && (!!existing || (!!key.trim() && !!host))}
+      // 编辑模式下属性至少留一个挂靠类（后端 attr_needs_class）；新建模式用 host 单选
+      canSave={
+        !!label.trim() &&
+        (existing ? domains.length > 0 : !!key.trim() && !!host)
+      }
       busy={save.isPending}
       onSave={() => save.mutate()}
       onCancel={onClose}
@@ -695,6 +708,20 @@ export function AttributeDialog({
             options={hostOpts}
             className="w-full"
             placeholder={S.ontology.searchTypes}
+          />
+        </Field>
+      )}
+      {existing && (
+        <Field
+          label={S.ontology.attributeHost}
+          hint={S.ontology.attributeHostHint}
+        >
+          <MultiSearchSelect
+            values={domains}
+            options={hostOpts}
+            onToggle={(id) => toggleIn(setDomains, id)}
+            placeholder={S.ontology.searchTypes}
+            emptyHint={S.ontology.anyType}
           />
         </Field>
       )}

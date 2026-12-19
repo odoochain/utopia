@@ -8,13 +8,14 @@ mod datasource_routes;
 pub(crate) mod documents_routes;
 mod events_routes;
 mod export_routes;
+mod google_drive_routes;
 mod graph_routes;
 mod jobs_routes;
 mod kbs;
 mod mapping_routes;
 mod mcp;
 mod members_routes;
-mod oidc_routes;
+pub mod oidc_routes;
 mod ontology_regression_routes;
 pub(crate) mod ontology_routes;
 mod question_routes;
@@ -122,6 +123,9 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         .route("/auth/oidc/callback", get(oidc_routes::callback))
         // 受信的另一个应用拿它用户刚到手的 ID token 换一个会话（0066）
         .route("/auth/oidc/exchange", post(oidc_routes::exchange))
+        // Google Drive 来源（0074）：部署配了 OAuth 客户端才有；回调落在连接弹窗里
+        .route("/google-drive/status", get(google_drive_routes::status))
+        .route("/google-drive/callback", get(google_drive_routes::callback))
         // 我自己的绑定：看、解绑。绑定走 `/auth/oidc/start?link=1`，由本人完成
         .route(
             "/auth/oidc/me",
@@ -140,6 +144,7 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         .route("/workspaces/{id}/kbs", get(kbs::list).post(kbs::create))
         // 建库界面用的静态清单，与具体工作区无关
         .route("/ontology-packs", get(kbs::list_packs))
+        .route("/scenario-packs", get(kbs::list_scenario_packs))
         .route("/workspaces/{id}/my-kbs", get(kbs::my_kbs))
         .route(
             "/workspaces/{id}/settings",
@@ -178,6 +183,7 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         .route("/kbs/{id}/export", get(export_routes::export))
         // 失败任务回队列（#216）：库内给 Editor，全局给管理员
         .route("/kbs/{id}/jobs/failed", get(jobs_routes::failed_in_kb))
+        .route("/kbs/{id}/jobs/active", get(jobs_routes::active_in_kb))
         .route("/kbs/{id}/jobs/requeue", post(jobs_routes::requeue_in_kb))
         .route("/jobs/requeue", post(jobs_routes::requeue_all))
         // 一个任务的状态（0051）：人定完短语签名拿到 job id 后来这里问跑完没
@@ -196,7 +202,8 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         .route(
             "/admin/users/{id}",
             axum::routing::delete(admin_routes::deactivate_user)
-                .post(admin_routes::reactivate_user),
+                .post(admin_routes::reactivate_user)
+                .put(admin_routes::set_system_admin),
         )
         // 管理员看得见谁绑了哪个 subject，也能解绑；**不能替人绑定**（0056）
         .route("/admin/oidc/identities", get(oidc_routes::identities))
@@ -339,6 +346,10 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             get(ontology_routes::list_entity_instances),
         )
         .route(
+            "/kbs/{id}/ontology/entity-types/{type_id}/evidence",
+            get(ontology_routes::list_entity_instances_evidence),
+        )
+        .route(
             "/kbs/{id}/ontology/relation-types",
             post(ontology_routes::create_relation_type),
         )
@@ -346,6 +357,10 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             "/kbs/{id}/ontology/relation-types/{type_id}",
             patch(ontology_routes::update_relation_type)
                 .delete(ontology_routes::delete_relation_type),
+        )
+        .route(
+            "/kbs/{id}/ontology/relation-types/{type_id}/facts",
+            get(ontology_routes::list_relation_facts_evidence),
         )
         // 声明来晚了（#341）：谁的哪一端挂着两个以上开放值；补上声明后把账对一遍
         .route(
@@ -473,6 +488,11 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             "/kbs/{id}/sources/{source_id}/runs",
             get(sources_routes::runs),
         )
+        // 按推送时的 external_id 读回文档（#1276）：id 里可能有 `/`，所以走查询参数
+        .route(
+            "/kbs/{id}/sources/{source_id}/documents/by-external-id",
+            get(documents_routes::by_external_id),
+        )
         .route(
             "/kbs/{id}/sources/{source_id}/re-extract",
             post(sources_routes::re_extract),
@@ -497,6 +517,18 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             post(sources_routes::push_statements).layer(DefaultBodyLimit::max(
                 4 * sources_routes::STATEMENTS_MAX_BYTES,
             )),
+        )
+        .route(
+            "/kbs/{id}/sources/{source_id}/google-drive/connect",
+            post(google_drive_routes::connect),
+        )
+        .route(
+            "/kbs/{id}/sources/{source_id}/google-drive/connection",
+            axum::routing::delete(google_drive_routes::disconnect),
+        )
+        .route(
+            "/kbs/{id}/sources/{source_id}/google-drive/folders",
+            get(google_drive_routes::folders).put(google_drive_routes::select),
         )
         .route(
             "/kbs/{id}/sources/{source_id}/token",
@@ -652,7 +684,19 @@ async fn jobs_noop(
 mod rule_metadata_tests;
 
 #[cfg(test)]
+mod system_admin_tests;
+
+#[cfg(test)]
 mod oidc_exchange_tests;
 
 #[cfg(test)]
+mod token_setup_tests;
+
+#[cfg(test)]
+mod token_read_tests;
+
+#[cfg(test)]
 mod rule_expression_tests;
+
+#[cfg(test)]
+mod read_timeout_tests;

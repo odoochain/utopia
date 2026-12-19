@@ -7,9 +7,11 @@ use serde::Deserialize;
 use serde_json::json;
 use utopia_core::models::Role;
 use utopia_core::AppError;
+use utopia_store::ontology::{Lacking, LinkEnd};
 use uuid::Uuid;
 
-use crate::auth::AuthUser;
+use crate::api::documents_routes::require_reader_kb;
+use crate::auth::{AuthUser, SessionOrToken};
 use crate::error::ApiResult;
 use crate::state::AppState;
 
@@ -22,12 +24,13 @@ async fn require_kb(
     utopia_store::access::require_kb(&state.pool, user, kb_id, min).await
 }
 
+/// 令牌也读得到（0014 决定 7）：类别 key 要先换成类型 id，才能去查实例
 pub async fn get(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: SessionOrToken,
     Path(kb_id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    require_reader_kb(&state, &reader, kb_id).await?;
     let (entity_types, relation_types) = tokio::try_join!(
         utopia_store::ontology::entity_type_views(&state.pool, kb_id),
         utopia_store::ontology::relation_type_views(&state.pool, kb_id),
@@ -44,26 +47,247 @@ pub struct InstancesQuery {
     pub page: i64,
     #[serde(default = "default_per")]
     pub per: i64,
+    /// 只列缺这条关系的成员：属性的 key，或一个开放短语（#1269）
+    #[serde(default)]
+    pub missing_predicate: Option<String>,
+    /// out（缺省，成员是主语）| in（成员是宾语）| either
+    #[serde(default)]
+    pub missing_direction: Option<String>,
 }
 
 fn default_per() -> i64 {
     12
 }
 
+/// 「缺哪条关系、看哪一端」：没给谓词就是不筛；给了空谓词或认不得的方向是 422
+fn missing_link(q: &InstancesQuery) -> Result<Option<(&str, LinkEnd)>, AppError> {
+    let end = match q.missing_direction.as_deref() {
+        None | Some("out") => LinkEnd::Out,
+        Some("in") => LinkEnd::In,
+        Some("either") => LinkEnd::Either,
+        Some(other) => {
+            return Err(AppError::invalid(
+                "bad_missing_direction",
+                format!("missing_direction must be out, in or either, not `{other}`"),
+            ))
+        }
+    };
+    let Some(predicate) = q.missing_predicate.as_deref() else {
+        return Ok(None);
+    };
+    if predicate.trim().is_empty() {
+        return Err(AppError::invalid(
+            "bad_missing_predicate",
+            "missing_predicate must name a relation or a phrase",
+        ));
+    }
+    Ok(Some((predicate.trim(), end)))
+}
+
 /// 某个类下的实体实例列表（详情区右侧，分页）。
+/// 带 `missing_predicate` 时只列缺那条关系的成员，并回显认作它的属性与短语。
+/// 令牌也读得到（0014 决定 7）。
 pub async fn list_entity_instances(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    reader: SessionOrToken,
     Path((kb_id, type_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<InstancesQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    let missing = missing_link(&q)?;
+    require_reader_kb(&state, &reader, kb_id).await?;
+    let per = q.per.clamp(1, 100);
+    let page = q.page.max(0);
+    let predicate = match missing {
+        Some((p, end)) => Some((
+            utopia_store::ontology::link_predicate(&state.pool, kb_id, p).await?,
+            end,
+        )),
+        None => None,
+    };
+    let lacking = predicate.as_ref().map(|(predicate, end)| Lacking {
+        predicate,
+        end: *end,
+    });
+    let (rows, total) = utopia_store::ontology::entity_instances(
+        &state.pool,
+        kb_id,
+        type_id,
+        lacking,
+        per,
+        page * per,
+    )
+    .await?;
+    let mut body = json!({ "entities": rows, "total": total });
+    if let Some((p, _)) = &predicate {
+        body["missing"] = json!({
+            "relation_type_id": p.relation_type_id,
+            "phrases": p.phrases(),
+        });
+    }
+    Ok(Json(body))
+}
+
+/// 实例列表 + 每条实例前几条事实 + 各自的第一条有效证据（本体编辑器实例溯源）。
+///
+/// 列表本身复用 [`list_entity_instances`] 的分页与 `missing_predicate` 口径；事实与
+/// 证据在一个 handler 里拼好，一次请求带回一页——界面展开每一行都不再逐条拉。
+#[derive(Deserialize)]
+pub struct InstancesEvidenceQuery {
+    #[serde(default)]
+    pub page: i64,
+    #[serde(default = "default_per")]
+    pub per: i64,
+    #[serde(default)]
+    pub missing_predicate: Option<String>,
+    #[serde(default)]
+    pub missing_direction: Option<String>,
+    /// 每个实例带几条事实。默认 3——列表要一眼扫得完，想多看进图谱页
+    #[serde(default = "default_facts")]
+    pub facts: i64,
+}
+
+fn default_facts() -> i64 {
+    3
+}
+
+pub async fn list_entity_instances_evidence(
+    State(state): State<AppState>,
+    reader: SessionOrToken,
+    Path((kb_id, type_id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<InstancesEvidenceQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    // 复用实例列表的 missing 口径：先落成绑定，missing_link 返回的 &str 借它的字段
+    let iq = InstancesQuery {
+        page: q.page,
+        per: q.per,
+        missing_predicate: q.missing_predicate,
+        missing_direction: q.missing_direction,
+    };
+    let missing = missing_link(&iq)?;
+    require_reader_kb(&state, &reader, kb_id).await?;
+    let per = q.per.clamp(1, 100);
+    let page = q.page.max(0);
+    let facts_per = q.facts.clamp(1, 10);
+    let predicate = match missing {
+        Some((p, end)) => Some((
+            utopia_store::ontology::link_predicate(&state.pool, kb_id, p).await?,
+            end,
+        )),
+        None => None,
+    };
+    let lacking = predicate.as_ref().map(|(predicate, end)| Lacking {
+        predicate,
+        end: *end,
+    });
+    let (rows, total) = utopia_store::ontology::entity_instances(
+        &state.pool,
+        kb_id,
+        type_id,
+        lacking,
+        per,
+        page * per,
+    )
+    .await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    // 两步都只各走一次 SQL：先按实例取各自的前几条事实，再按事实批量取每条的第一条证据
+    let facts = utopia_store::graph::instance_facts(&state.pool, kb_id, &ids, facts_per).await?;
+    let fact_ids: Vec<Uuid> = facts.iter().map(|f| f.id).collect();
+    let evidence = utopia_store::graph::evidence_for_facts(&state.pool, kb_id, &fact_ids).await?;
+    let evidence_by_fact: std::collections::HashMap<Uuid, &utopia_core::models::EvidenceView> =
+        evidence.iter().map(|(id, ev)| (*id, ev)).collect();
+    // 按实例分组：列表顺序就是 rows 的顺序，前端直接渲染
+    let entities: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|e| {
+            let fact_rows: Vec<serde_json::Value> = facts
+                .iter()
+                .filter(|f| f.entity_id == e.id)
+                .map(|f| {
+                    json!({
+                        "id": f.id,
+                        "direction": f.direction,
+                        "predicate_key": f.predicate_key,
+                        "predicate_label": f.predicate_label,
+                        "subject_name": f.subject_name,
+                        "other_id": f.other_id,
+                        "other_name": f.other_name,
+                        "other_type": f.other_type,
+                        "object_value": f.object_value,
+                        "holds_from": f.holds_from,
+                        "holds_to": f.holds_to,
+                        "confidence": f.confidence,
+                        "evidence_count": f.evidence_count,
+                        "corrected": f.corrected,
+                        "evidence": evidence_by_fact.get(&f.id).copied(),
+                    })
+                })
+                .collect();
+            json!({
+                "id": e.id,
+                "name": e.name,
+                "fact_count": e.fact_count,
+                "facts": fact_rows,
+            })
+        })
+        .collect();
+    let mut body = json!({ "entities": entities, "total": total });
+    if let Some((p, _)) = &predicate {
+        body["missing"] = json!({
+            "relation_type_id": p.relation_type_id,
+            "phrases": p.phrases(),
+        });
+    }
+    Ok(Json(body))
+}
+
+/// 一条关系的实例页 + 各事实第一条有效证据（关系/属性面板实例溯源）。
+#[derive(Deserialize)]
+pub struct RelationFactsQuery {
+    #[serde(default)]
+    pub page: i64,
+    #[serde(default = "default_per")]
+    pub per: i64,
+}
+
+pub async fn list_relation_facts_evidence(
+    State(state): State<AppState>,
+    reader: SessionOrToken,
+    Path((kb_id, type_id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<RelationFactsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_reader_kb(&state, &reader, kb_id).await?;
     let per = q.per.clamp(1, 100);
     let page = q.page.max(0);
     let (rows, total) =
-        utopia_store::ontology::entity_instances(&state.pool, kb_id, type_id, per, page * per)
+        utopia_store::graph::facts_by_predicate(&state.pool, kb_id, type_id, per, page * per)
             .await?;
-    Ok(Json(json!({ "entities": rows, "total": total })))
+    let fact_ids: Vec<Uuid> = rows.iter().map(|f| f.id).collect();
+    let evidence = utopia_store::graph::evidence_for_facts(&state.pool, kb_id, &fact_ids).await?;
+    let evidence_by_fact: std::collections::HashMap<Uuid, &utopia_core::models::EvidenceView> =
+        evidence.iter().map(|(id, ev)| (*id, ev)).collect();
+    let facts: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|f| {
+            json!({
+                "id": f.id,
+                "direction": f.direction,
+                "predicate_key": f.predicate_key,
+                "predicate_label": f.predicate_label,
+                "subject_name": f.subject_name,
+                "other_id": f.other_id,
+                "other_name": f.other_name,
+                "other_type": f.other_type,
+                "object_value": f.object_value,
+                "holds_from": f.holds_from,
+                "holds_to": f.holds_to,
+                "confidence": f.confidence,
+                "evidence_count": f.evidence_count,
+                "corrected": f.corrected,
+                "evidence": evidence_by_fact.get(&f.id).copied(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "facts": facts, "total": total })))
 }
 
 #[derive(Deserialize)]
@@ -88,13 +312,13 @@ pub struct EntityTypeReq {
     pub description: Option<String>,
 }
 
-/// 编辑器改了本体之后：先补向量索引，再排对齐。
+/// 编辑器或导入改了本体之后：先补向量索引，再排对齐。
 ///
 /// **新元素要有向量，对齐的短名单才看得见它。** 候选多于短名单长度时按向量挑
 /// （`phrase_alignment::shortlist`），类别词的候选类也按向量检索
 /// （`type_alignment::candidates_for`）；没向量的元素永远进不了名单，形状的指纹就不变，
 /// 建了也不重判——第一次真跑 `bordered_by` 就是这样（0061 cut 1.1 的采纳路径已经补了，
-/// 这里是编辑器的四个入口）。描述改了也算：向量按「当时嵌的原文」判陈，改了描述的行
+/// 这里是编辑器的四个入口与 OWL 导入）。描述改了也算：向量按「当时嵌的原文」判陈，改了描述的行
 /// 会被同一个任务重嵌。
 ///
 /// **排任务，不就地跑。** 就地嵌一次要付一趟嵌入请求的固定开销，本体页一口气建 28 条
@@ -541,15 +765,17 @@ pub async fn stored_proposals(
 pub struct DecideProposalReq {
     pub section: String,
     pub key: String,
-    /// adopted | rejected
+    /// 只收 rejected；采纳走 `/ontology/proposals/adopt`
     pub status: String,
-    /// 拒绝的理由（0061：下一轮代理读得到）。采纳时忽略
+    /// 拒绝的理由（0061：下一轮代理读得到）
     #[serde(default)]
     pub reason: Option<String>,
 }
 
-/// 一条提案有人表态了。**改状态不删行**：采纳发生过、拒绝也发生过，
-/// 而拒绝留痕正是下一轮 Suggest 不再把它刷回待看的依据。
+/// 拒绝一条提案。**改状态不删行**：拒绝留痕正是下一轮代理不再把它刷回待看的依据。
+///
+/// 从前这里也收 adopted，只把状态改成采纳，元素、回归用例、对齐一样都没有。采纳要把
+/// 这些和状态一起提交，只有 `/ontology/proposals/adopt` 做得到（0061 决定 3）
 pub async fn decide_proposal(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
@@ -557,35 +783,25 @@ pub async fn decide_proposal(
     Json(req): Json<DecideProposalReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
-    if !matches!(req.status.as_str(), "adopted" | "rejected") {
-        return Err(AppError::invalid("bad_status", "status 只能是 adopted 或 rejected").into());
-    }
-    let reason = req
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if req.status == "rejected" && reason.is_some() {
-        utopia_store::ontology::reject_proposal(
-            &state.pool,
-            kb_id,
-            &req.section,
-            &req.key,
-            reason,
-            user.id,
+    if req.status == "adopted" {
+        return Err(AppError::invalid(
+            "adoption_endpoint",
+            "Adopt a proposal through /ontology/proposals/adopt; this endpoint only rejects",
         )
-        .await?;
-    } else {
-        utopia_store::ontology::decide_proposal(
-            &state.pool,
-            kb_id,
-            &req.section,
-            &req.key,
-            &req.status,
-            user.id,
-        )
-        .await?;
+        .into());
     }
+    if req.status != "rejected" {
+        return Err(AppError::invalid("bad_status", "status 只能是 rejected").into());
+    }
+    utopia_store::ontology::reject_proposal(
+        &state.pool,
+        kb_id,
+        &req.section,
+        &req.key,
+        req.reason.as_deref(),
+        user.id,
+    )
+    .await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -605,12 +821,16 @@ pub async fn preview_import(
     Ok(Json(json!({ "filename": filename, "plan": plan })))
 }
 
+/// 写令牌也能导（0014 决定 6）：新库的本体与库一起由同一个客户端搭好
 pub async fn apply_import(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: SessionOrToken,
     Path(kb_id): Path<Uuid>,
     multipart: axum::extract::Multipart,
 ) -> ApiResult<Json<serde_json::Value>> {
+    caller.require_write(Some(kb_id))?;
+    let token_id = caller.token_id();
+    let user = caller.user;
     require_kb(&state, &user, kb_id, Role::Editor).await?;
     let (filename, bytes) = read_upload(multipart).await?;
     // 导入会改判据（公理链、domain/range、父边）：先把旧本体下会检出的违规
@@ -622,7 +842,7 @@ pub async fn apply_import(
     let was_detected = utopia_store::reasoning::detection_keys(&mut baseline_tx, kb_id).await?;
     baseline_tx.commit().await?;
     let (import_id, plan) =
-        match crate::owl_import::apply(&state, kb_id, user.id, &filename, &bytes).await {
+        match crate::owl_import::apply(&state, kb_id, user.id, token_id, &filename, &bytes).await {
             Ok(v) => v,
             Err(e) => {
                 // apply 是多笔提交：中途失败时一部分判据已经落了。尽力对账——
@@ -652,6 +872,10 @@ pub async fn apply_import(
     let violations =
         utopia_store::reasoning::reconcile_ontology(&mut tx, kb_id, &was_detected).await?;
     tx.commit().await?;
+    // 本体多了类和属性：没有类时判成「没有」的类别词、对不上属性的签名要重判（0044 对齐）。
+    // 与编辑器同一步：先补向量再排类别词对齐，它收尾时排短语对齐。补向量那份 apply 已经
+    // 排了，撞上排着的不再排；导入已经落库，排不上也不把它报成失败
+    let _ = reindex_then_align(&state, kb_id, "align_types").await;
     state.emit_review(kb_id);
     Ok(Json(
         json!({ "import_id": import_id, "plan": plan, "violations": violations }),
@@ -818,4 +1042,50 @@ pub async fn approve_refinement(
     )
     .await;
     Ok(Json(json!({ "moved": moved, "batch": batch })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(predicate: Option<&str>, direction: Option<&str>) -> InstancesQuery {
+        InstancesQuery {
+            page: 0,
+            per: 12,
+            missing_predicate: predicate.map(str::to_owned),
+            missing_direction: direction.map(str::to_owned),
+        }
+    }
+
+    fn code(r: Result<Option<(&str, LinkEnd)>, AppError>) -> &'static str {
+        match r {
+            Err(AppError::Invalid { code, .. }) => code,
+            _ => "",
+        }
+    }
+
+    #[test]
+    fn a_missing_link_reads_its_predicate_and_end() {
+        assert_eq!(missing_link(&query(None, None)).ok(), Some(None));
+        assert_eq!(
+            missing_link(&query(Some(" works_for "), None)).ok(),
+            Some(Some(("works_for", LinkEnd::Out)))
+        );
+        assert_eq!(
+            missing_link(&query(Some("acquired"), Some("either"))).ok(),
+            Some(Some(("acquired", LinkEnd::Either)))
+        );
+    }
+
+    #[test]
+    fn a_blank_predicate_or_an_unknown_end_is_422() {
+        assert_eq!(
+            code(missing_link(&query(Some("  "), None))),
+            "bad_missing_predicate"
+        );
+        assert_eq!(
+            code(missing_link(&query(Some("works_for"), Some("up")))),
+            "bad_missing_direction"
+        );
+    }
 }

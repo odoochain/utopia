@@ -17,13 +17,11 @@ use crate::state::AppState;
 
 const SEARCH_TOP_K: usize = 6;
 const TOOL_CHUNK_CHARS: usize = 800;
-/// `get_document` 一次最多回多少字。检索那边的 800 字是为了让六条命中都装得下，
-/// 这边只有一篇文档，而问的人已经知道要读哪一篇——截在答案前面才是这个工具
-/// 要消灭的毛病
+/// `get_document` 每页的正文预算；超出的部分用字符 offset 续读，不把上下文塞满。
 const DOCUMENT_CHARS: usize = 24_000;
 /// 一次 changes 最多回多少条。刚灌完的库里 asserted 是成百上千条，全发出去
 /// 只会把上下文填满而不增加信息——有信息量的是 corrected/rejected，那类事件
-/// 本来就稀少。截断时正文末尾写明，模型据此收窄窗口：界面上那一步的 "40+"
+/// 本来就稀少。截断时正文末尾给出下一页，模型据此续读：界面上那一步的 "40+"
 /// 只给人看，模型读不到
 const CHANGES_LIMIT: i64 = 40;
 
@@ -49,6 +47,11 @@ pub struct ToolCtx<'a> {
 }
 
 impl ToolCtx<'_> {
+    /// 工具的读走交互读的池子（有 `statement_timeout`）；`remember` 的写与数据源仍用 `state.pool`
+    pub(super) fn reads(&self) -> &sqlx::PgPool {
+        &self.state.interactive_pool
+    }
+
     /// 这一轮有没有来源清单：对话有，MCP 没有（MCP 的调用总带着令牌）。
     /// 图谱事实行上的 `[n]` 只在有清单时印（#935）——号码指向清单里的一条，
     /// 对一个手里没有清单的调用方没有意义，它从 `structuredContent` 的 `document_ids` 取出处
@@ -56,32 +59,41 @@ impl ToolCtx<'_> {
         self.via_token.is_none()
     }
 
-    /// 一段文字的向量，用这个工作区配的嵌入模型。没配、或调用失败时 None：
-    /// 图谱工具照常按子串走，向量只是第二阶段
-    pub async fn embed(&self, text: &str) -> Option<Vec<f32>> {
-        let settings = utopia_store::settings::get(&self.state.pool, self.workspace_id)
-            .await
-            .ok()
-            .flatten()?;
-        let client = crate::llm_util::embed_client(&settings)?;
-        match client.embed(&[text.to_string()]).await {
+    /// 一段文字的向量，用这个工作区配的嵌入模型。没配、或调用失败时 `Ok(None)`：
+    /// 图谱工具照常按子串走，向量只是第二阶段。读设置超时是 `Err`，见 [`optional_read`]
+    pub async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>, String> {
+        let settings = optional_read(
+            utopia_store::settings::get(self.reads(), self.workspace_id).await,
+            "Embedding settings lookup",
+        )?
+        .flatten();
+        let Some(client) = settings.as_ref().and_then(crate::llm_util::embed_client) else {
+            return Ok(None);
+        };
+        Ok(match client.embed(&[text.to_string()]).await {
             Ok(mut v) if !v.is_empty() => Some(v.remove(0)),
             Ok(_) => None,
             Err(e) => {
                 tracing::warn!(error = %e, "嵌入失败，图谱工具按子串匹配");
                 None
             }
-        }
+        })
     }
 
     /// [`Self::embed`]，同一轮里同样的文字只嵌一次（见 [`ToolSink::embeddings`]）
-    pub async fn embed_once(&self, sink: &mut ToolSink, text: &str) -> Option<Vec<f32>> {
+    pub async fn embed_once(
+        &self,
+        sink: &mut ToolSink,
+        text: &str,
+    ) -> Result<Option<Vec<f32>>, String> {
         if let Some(vec) = sink.embeddings.get(text) {
-            return Some(vec.clone());
+            return Ok(Some(vec.clone()));
         }
-        let vec = self.embed(text).await?;
+        let Some(vec) = self.embed(text).await? else {
+            return Ok(None);
+        };
         sink.embeddings.insert(text.to_string(), vec.clone());
-        Some(vec)
+        Ok(Some(vec))
     }
 }
 
@@ -192,6 +204,30 @@ impl Step {
 
     pub(crate) fn json(self) -> serde_json::Value {
         serde_json::Value::Object(self.0)
+    }
+}
+
+/// 可有可无的读（引文、名字、排序、谓词对齐）：读不出来是 `None`，答案照给；读超时不能这样，
+/// 不然答案悄悄变薄，所以那时是 `Err(TIMED_OUT)`，调用方整次失败
+pub(super) fn optional_read<T>(
+    result: utopia_core::AppResult<T>,
+    what: &str,
+) -> Result<Option<T>, String> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.is_timeout() => Err(crate::error::TIMED_OUT.into()),
+        Err(e) => {
+            tracing::warn!(error = %e, "{what} failed");
+            Ok(None)
+        }
+    }
+}
+
+/// 读失败时告诉调用方的话：到了 `statement_timeout` 就说读超时了，不然用 `fallback`
+pub(super) fn read_failure(error: &utopia_core::AppError, fallback: &str) -> String {
+    match error.is_timeout() {
+        true => crate::error::TIMED_OUT.into(),
+        false => fallback.into(),
     }
 }
 
@@ -330,7 +366,7 @@ pub async fn search_chunks(
         Err(e) => {
             tracing::warn!(error = %e, "MCP chunk search failed");
             return ToolResult::new(
-                "Could not search the documents.".into(),
+                read_failure(&e, "Could not search the documents."),
                 Step::new("search", q, "failed").status("failed").json(),
             )
             .error();
@@ -391,54 +427,79 @@ pub async fn get_document(
     else {
         return refuse(Step::new("document", "?", "invalid id").invalid("document_id"));
     };
+    let offset = match args.get("offset") {
+        None => 0,
+        Some(value) => {
+            let Some(offset) = value.as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                return ToolResult::new(
+                    "get_document needs `offset` to be a non-negative integer character position."
+                        .into(),
+                    Step::new("document", "?", "invalid offset")
+                        .invalid("offset")
+                        .json(),
+                )
+                .error();
+            };
+            offset
+        }
+    };
     // 本库之外的 id 一律当作不存在——分不出「没有」和「不给你看」才是对的
-    let doc = match utopia_store::documents::find_in_kb(&ctx.state.pool, ctx.kb_id, id).await {
+    let doc = match utopia_store::documents::find_in_kb(ctx.reads(), ctx.kb_id, id).await {
         Ok(Some(doc)) => doc,
         Ok(None) => return refuse(Step::new("document", "?", "not found").status("not_found")),
         Err(e) => {
             tracing::warn!(error = %e, "MCP document lookup failed");
             return ToolResult::new(
-                "Could not read the document.".into(),
+                read_failure(&e, "Could not read the document."),
                 Step::new("document", "?", "failed").status("failed").json(),
             )
             .error();
         }
     };
-    let chunks =
-        match utopia_store::documents::chunks_in_document(&ctx.state.pool, ctx.kb_id, id).await {
-            Ok(chunks) => chunks,
-            Err(e) => {
-                tracing::warn!(error = %e, "MCP document chunk read failed");
-                return ToolResult::new(
-                    "Could not read the document.".into(),
-                    Step::new("document", doc.filename, "failed")
-                        .status("failed")
-                        .json(),
-                )
-                .error();
-            }
-        };
+    let chunks = match utopia_store::documents::chunks_in_document(ctx.reads(), ctx.kb_id, id).await
+    {
+        Ok(chunks) => chunks,
+        Err(e) => {
+            tracing::warn!(error = %e, "MCP document chunk read failed");
+            return ToolResult::new(
+                read_failure(&e, "Could not read the document."),
+                Step::new("document", doc.filename, "failed")
+                    .status("failed")
+                    .json(),
+            )
+            .error();
+        }
+    };
 
     let mut lines = Vec::new();
+    let mut skip = offset;
     let mut used = 0usize;
     let mut omitted = 0usize;
     for c in &chunks {
         let body = c.text.trim();
         let len = body.chars().count();
+        // offset 只数按顺序拼接的正文，不数标题、引证和分块之间的排版。
+        if offset > 0 && skip >= len {
+            skip -= len;
+            continue;
+        }
+        let remaining = len - skip;
         let room = DOCUMENT_CHARS.saturating_sub(used);
         // 装不下的分块整块不发，也不引——发一个引证编号出去而正文不在，
         // 界面上落成一条指不到东西的引证
         if room == 0 {
-            omitted += len;
+            omitted += remaining;
             continue;
         }
-        let body: String = if len > room {
-            omitted += len - room;
-            body.chars().take(room).collect()
+        let read = remaining.min(room);
+        let body: String = if skip > 0 || remaining > room {
+            body.chars().skip(skip).take(read).collect()
         } else {
             body.to_string()
         };
-        used += body.chars().count();
+        skip = 0;
+        omitted += remaining - read;
+        used += read;
         let n = cite(sink, c.id.to_string(), |n| source_json(n, c));
         lines.push(format!(
             "[{n}] \"{}\" section {}:\n{body}",
@@ -447,7 +508,10 @@ pub async fn get_document(
         ));
     }
     if omitted > 0 {
-        lines.push(format!("… truncated, {omitted} chars omitted"));
+        lines.push(format!(
+            "… truncated, {omitted} chars omitted; call get_document with document_id: {id}, offset: {} to continue",
+            offset + used
+        ));
     }
 
     let when = doc
@@ -459,7 +523,9 @@ pub async fn get_document(
         doc.filename,
         chunks.len()
     );
-    let text = if lines.is_empty() {
+    let text = if lines.is_empty() && offset > 0 {
+        format!("{header}\n(no text remaining at offset {offset})")
+    } else if lines.is_empty() {
         format!("{header}\n(no text)")
     } else {
         format!("{header}\n\n{}", lines.join("\n\n"))
@@ -521,18 +587,26 @@ pub async fn search_docs(
 /// 这个库的判据。**把阈值原样给出来**——模型要能解释「凭什么算含气井」，
 /// 而不是猜一个听起来合理的门槛。
 pub async fn list_rules(ctx: &ToolCtx<'_>) -> ToolResult {
-    let Ok(rules) = utopia_store::business_rules::list(&ctx.state.pool, ctx.kb_id).await else {
-        return ToolResult::new(
-            "Could not read the rules.".to_string(),
+    let failed = |e: utopia_core::AppError| {
+        ToolResult::new(
+            read_failure(&e, "Could not read the rules."),
             Step::new("tool", "list_rules", "failed")
                 .status("failed")
                 .json(),
         )
-        .error();
+        .error()
     };
-    if rules.is_empty() {
+    let rules = match utopia_store::business_rules::list(ctx.reads(), ctx.kb_id).await {
+        Ok(rules) => rules,
+        Err(e) => return failed(e),
+    };
+    let axioms = match utopia_store::reasoning::active_axiom_rules(ctx.reads(), ctx.kb_id).await {
+        Ok(axioms) => axioms,
+        Err(e) => return failed(e),
+    };
+    if rules.is_empty() && axioms.is_empty() {
         return ToolResult::new(
-            "This base has no business rules.".to_string(),
+            "This base has no business rules or active ontology axioms.".to_string(),
             Step::new("tool", "list_rules", "none").count(0).json(),
         );
     }
@@ -541,23 +615,18 @@ pub async fn list_rules(ctx: &ToolCtx<'_>) -> ToolResult {
         .filter(|r| r["conclusion"] == "computed")
         .map(|r| &r["conclude_expr"])
         .collect();
-    let Ok(descriptions) = utopia_store::business_rules::describe_expressions(
-        &ctx.state.pool,
+    let descriptions = match utopia_store::business_rules::describe_expressions(
+        ctx.reads(),
         ctx.kb_id,
         &expressions,
     )
     .await
-    else {
-        return ToolResult::new(
-            "Could not read the rules.".to_string(),
-            Step::new("tool", "list_rules", "failed")
-                .status("failed")
-                .json(),
-        )
-        .error();
+    {
+        Ok(descriptions) => descriptions,
+        Err(e) => return failed(e),
     };
     let mut descriptions = descriptions.into_iter();
-    let text = rules
+    let mut text = rules
         .iter()
         .map(|r| {
             let conditions = r["conditions"]
@@ -640,7 +709,35 @@ pub async fn list_rules(ctx: &ToolCtx<'_>) -> ToolResult {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let n = rules.len();
+    if rules.is_empty() {
+        text = "This base has no business rules.".to_string();
+    }
+    if !axioms.is_empty() {
+        // 声明存在不等于本库正在据此派生；关闭开关时仍列定义，但必须说明没有执行。
+        let kb = match utopia_store::kbs::get(ctx.reads(), ctx.kb_id).await {
+            Ok(kb) => kb,
+            Err(e) => return failed(e),
+        };
+        text.push_str(if kb.materialize_inferences {
+            "\n\nOntology axioms (from property declarations):\n"
+        } else {
+            "\n\nOntology axioms (derivation is off for this base; nothing is derived from these):\n"
+        });
+        let lines: Vec<_> = axioms
+            .iter()
+            .map(|a| {
+                let (p, q) = (&a.predicate, &a.target);
+                let conclusion = match a.kind {
+                    "transitive" => format!("X {p} Y AND Y {p} Z ⇒ X {p} Z"),
+                    "symmetric" | "inverse" => format!("X {p} Y ⇒ Y {q} X"),
+                    _ => format!("X {p} Y ⇒ X {q} Y"),
+                };
+                format!("{} of {p}: {conclusion}", a.kind)
+            })
+            .collect();
+        text.push_str(&lines.join("\n"));
+    }
+    let n = rules.len() + axioms.len();
     ToolResult::new(
         text,
         Step::new("tool", "list_rules", format!("{n} rules"))
@@ -663,16 +760,25 @@ pub async fn rule_matches(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolRe
         );
     };
     let limit = args["limit"].as_i64().unwrap_or(50).clamp(1, 200);
-    let Ok((rows, total)) =
-        utopia_store::business_rules::matches(&ctx.state.pool, ctx.kb_id, rule_id, limit, 0).await
-    else {
-        return ToolResult::new(
-            "Could not read what that rule marks.".to_string(),
-            Step::new("tool", "rule_matches", "failed")
-                .status("failed")
-                .json(),
-        )
-        .error();
+    let (rows, total) = match utopia_store::business_rules::matches(
+        ctx.reads(),
+        ctx.kb_id,
+        rule_id,
+        limit,
+        0,
+    )
+    .await
+    {
+        Ok(page) => page,
+        Err(e) => {
+            return ToolResult::new(
+                read_failure(&e, "Could not read what that rule marks."),
+                Step::new("tool", "rule_matches", "failed")
+                    .status("failed")
+                    .json(),
+            )
+            .error();
+        }
     };
     if rows.is_empty() {
         return ToolResult::new(
@@ -740,7 +846,30 @@ pub async fn rule_matches(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolRe
     )
 }
 
+/// 两个按行分页的工具共用边界：数据库 OFFSET 收 i64，内存分页收 usize。
+pub(super) fn page_offset(args: &serde_json::Value, kind: &str) -> Result<usize, ToolResult> {
+    match args.get("offset") {
+        None => Ok(0),
+        Some(value) => value
+            .as_i64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| {
+                ToolResult::new(
+                    "Expected `offset` to be a non-negative integer row position.".into(),
+                    Step::new(kind, "?", "invalid offset")
+                        .invalid("offset")
+                        .json(),
+                )
+                .error()
+            }),
+    }
+}
+
 pub async fn changes(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolResult {
+    let offset = match page_offset(args, "changes") {
+        Ok(offset) => offset,
+        Err(result) => return result,
+    };
     // 两端与 `at` 同一种写法：YYYY / YYYY-MM / YYYY-MM-DD。`since` 取那一段的第一天，
     // `until` 取最后一天——「2023 年有什么变化」不该逼模型编一个 12 月 31 日
     let since = args["since"]
@@ -771,14 +900,15 @@ pub async fn changes(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolResult 
             .collect()
     });
     let kinds = kinds.filter(|k: &Vec<String>| !k.is_empty());
-    let rows = match utopia_store::graph::graph_changes(
-        &ctx.state.pool,
+    let mut rows = match utopia_store::graph::graph_changes(
+        ctx.reads(),
         ctx.kb_id,
         since,
         until,
         entity,
         kinds.as_deref(),
-        CHANGES_LIMIT,
+        CHANGES_LIMIT + 1,
+        offset as i64,
     )
     .await
     {
@@ -786,7 +916,7 @@ pub async fn changes(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolResult 
         Err(e) => {
             tracing::warn!(error = %e, "Graph changes lookup failed");
             return ToolResult::new(
-                "Could not read the graph changes.".into(),
+                read_failure(&e, "Could not read the graph changes."),
                 Step::new("changes", window, "failed")
                     .status("failed")
                     .json(),
@@ -794,29 +924,38 @@ pub async fn changes(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolResult 
             .error();
         }
     };
-    let text = if rows.is_empty() {
+    // 满一页不等于还有下一页；多读的一条只用来给出续读位置。
+    let more = rows.len() as i64 > CHANGES_LIMIT;
+    rows.truncate(CHANGES_LIMIT as usize);
+    let next_offset = more.then(|| offset + rows.len());
+    let text = if rows.is_empty() && offset > 0 {
+        format!("No recorded changes remaining in {window} at offset {offset}.")
+    } else if rows.is_empty() {
         format!("No recorded changes in {window}.")
     } else {
         let mut lines: Vec<String> = rows.iter().map(change_line).collect();
         // 取的是**最近**的四十条，更早的被截掉。不说的话模型会把这四十条当成窗口的
         // 全部，而要找的那次更正可能正好在更早的地方
-        if rows.len() as i64 == CHANGES_LIMIT {
+        if let Some(next) = next_offset {
+            let page = if offset == 0 {
+                format!("Only the {CHANGES_LIMIT} most recent changes in this window are listed")
+            } else {
+                format!("{CHANGES_LIMIT} changes at offset {offset} are listed")
+            };
             lines.push(format!(
-                "(Only the {CHANGES_LIMIT} most recent changes in this window are listed; it may \
-                 hold more. Narrow since/until, or pass kinds such as [\"corrected\", \
-                 \"rejected\"], to see the rest.)"
+                "({page}; call changes with offset={next} and the same window and filters to continue.)"
             ));
         }
         lines.join("\n")
     };
-    let detail = if rows.len() as i64 == CHANGES_LIMIT {
+    let detail = if more {
         format!("{CHANGES_LIMIT}+ changes")
     } else {
         format!("{} changes", rows.len())
     };
     let mut step = Step::new("changes", window.as_str(), detail)
         .count(rows.len())
-        .more(rows.len() as i64 == CHANGES_LIMIT);
+        .more(more);
     if let Some(day) = since_day {
         step = step.field("since", day.to_string());
     }
@@ -826,11 +965,14 @@ pub async fn changes(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolResult 
     ToolResult::new(text, step.json()).structured(json!({
         "kb_id": ctx.kb_id, "since": since, "until": until,
         "limit": CHANGES_LIMIT, "limit_reached": rows.len() as i64 == CHANGES_LIMIT,
+        "offset": offset, "next_offset": next_offset,
         "changes": rows.iter().map(|r| json!({
             "fact_id": r.fact_id, "at": r.at, "kind": r.kind,
             "subject_id": r.subject_id, "subject_name": r.subject_name,
             "predicate_label": r.predicate_label, "object_name": r.object_name,
             "object_value": r.object_value, "confidence": r.confidence,
+            "previous_object_name": r.previous_object_name,
+            "previous_object_value": r.previous_object_value,
             "valid_from": r.valid_from, "valid_to": r.valid_to,
             "valid_from_precision": r.valid_from_precision,
             "valid_to_precision": r.valid_to_precision,
@@ -1252,10 +1394,20 @@ fn changes_window(
 fn change_line(c: &GraphChange) -> String {
     // 字面值宾语与 `fact_line` 同一条规则（`literal_text`）：两个工具看到的
     // 不能是两种写法，否则 `{value, unit}` 在这里会印成一段 JSON
-    let object = match (&c.object_name, &c.object_value) {
+    let object_text = |name: &Option<String>, value: &Option<serde_json::Value>| match (name, value)
+    {
         (Some(name), _) => name.clone(),
         (None, Some(v)) => literal_text(v).unwrap_or_else(|| "?".to_string()),
         (None, None) => "?".to_string(),
+    };
+    let object = object_text(&c.object_name, &c.object_value);
+    let object = if c.kind == "corrected" {
+        format!(
+            "old: {} → new: {object}",
+            object_text(&c.previous_object_name, &c.previous_object_value)
+        )
+    } else {
+        object
     };
     // 世界轴两端按自己的精度写（time_text）；事件行上没有锚点，结束未知只能写成话
     let range = crate::time_text::span(crate::time_text::Span {
@@ -1367,6 +1519,25 @@ mod tests {
 
     // --- change_line --------------------------------------------------------
 
+    #[test]
+    fn a_correction_labels_the_old_value_before_the_new_value() {
+        let mut c = change("corrected");
+        c.subject_name = "acme-api".into();
+        c.predicate_label = Some("owned by".into());
+        c.previous_object_name = Some("team-a".into());
+        c.object_name = Some("team-b".into());
+        assert_eq!(
+            change_line(&c),
+            "2026-08-28T10:00:00Z corrected: acme-api owned by old: team-a → new: team-b"
+        );
+
+        c.previous_object_name = None;
+        c.object_name = None;
+        c.previous_object_value = Some(serde_json::json!({"value": 7, "unit": "kg"}));
+        c.object_value = Some(serde_json::json!({"value": 8, "unit": "kg"}));
+        assert!(change_line(&c).ends_with("old: 7 kg → new: 8 kg"));
+    }
+
     /// 年精度的起点写成年，不再印成 1 月 1 日；结束了不知哪天绝不写 now
     #[test]
     fn a_change_line_shows_each_end_at_its_precision() {
@@ -1407,6 +1578,8 @@ mod tests {
             predicate_label: Some("founded in".to_string()),
             object_name: None,
             object_value: None,
+            previous_object_name: None,
+            previous_object_value: None,
             valid_from: None,
             valid_to: None,
             // 两端都没日期就没有精度——夹具也得守这条不变量（见 `facts.valid_from_precision`）
@@ -1491,6 +1664,7 @@ mod tests {
             other_name: None,
             other_type: None,
             qualifiers: Vec::new(),
+            statement_qualifiers: Vec::new(),
             object_value: Some(value),
             valid_from: Some(t("2023-06-01T00:00:00Z")),
             valid_to: Some(t("2024-02-20T00:00:00Z")),
@@ -1504,6 +1678,7 @@ mod tests {
             stale: false,
             corrected: false,
             end_derived: false,
+            end_after_period: false,
             time_corrected: false,
             corrected_ends: None,
             closed_by_id: None,

@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use pgvector::Vector;
 use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
-use utopia_core::models::{ChunkView, Document, DocumentPage};
+use utopia_core::models::{ChunkView, Document, DocumentPage, SourcedChunk};
 use utopia_core::{AppError, AppResult};
 use utopia_ingest::ChunkPiece;
 use uuid::Uuid;
@@ -282,7 +282,13 @@ pub async fn replace_content_and_enqueue_processing(
     .bind(sha256)
     .bind(doc_time)
     .execute(&mut *tx)
-    .await?;
+    .await
+    .map_err(|e| match &e {
+        sqlx::Error::Database(db) if db.is_unique_violation() => AppError::Conflict(format!(
+            "File already exists (identical content): {filename}"
+        )),
+        _ => AppError::Db(e),
+    })?;
     sqlx::query(
         "INSERT INTO document_versions (id, document_id, version, sha256, size_bytes, doc_time)
          VALUES ($1, $2,
@@ -736,6 +742,21 @@ pub async fn find_by_source_sha(
     .await?)
 }
 
+/// 库里占着这份内容的那篇文档（`documents_kb_sha_idx` 管的范围：未清除的，含回收站里的）。
+pub async fn find_by_kb_sha(
+    pool: &PgPool,
+    kb_id: Uuid,
+    sha256: &str,
+) -> AppResult<Option<Document>> {
+    Ok(sqlx::query_as(
+        "SELECT * FROM documents WHERE kb_id = $1 AND sha256 = $2 AND purged_at IS NULL",
+    )
+    .bind(kb_id)
+    .bind(sha256)
+    .fetch_optional(pool)
+    .await?)
+}
+
 /// 迁移前的历史文档（无 external_key）按文件名认领——0008 之前建的行的一次性兜底。
 pub async fn find_legacy_by_filename(
     pool: &PgPool,
@@ -1074,11 +1095,9 @@ pub async fn finish_processing_if_current(
     .execute(&mut *tx)
     .await?;
     if graph_status == Some("queued") {
-        crate::jobs::enqueue_with_max_attempts_tx(
+        crate::jobs::enqueue_extraction_tx(
             &mut tx,
-            "extract_document",
             serde_json::json!({ "document_id": input.document.id }),
-            3,
         )
         .await?;
     }
@@ -1125,6 +1144,17 @@ pub async fn delete(
     if hit.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
+    // 排着的抽取任务直接停下：文档已删，认领后也只会空转到结束，白占 worker 名额。
+    // 跑着的不动——worker 手里那份到下一个 chunk 才发现文档没了，自己会结束，
+    // 这里改了行也停不住它。用 failed 而不是 DELETE：失败任务留痕、看得见停因
+    sqlx::query(
+        "UPDATE jobs SET status = 'failed', last_error = 'document deleted', updated_at = now()
+          WHERE kind = 'extract_document' AND payload->>'document_id' = $1
+            AND status = 'queued'",
+    )
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await?;
     let chunks: Vec<(Uuid,)> = sqlx::query_as(
         "UPDATE chunks SET superseded_at = now()
           WHERE document_id = $1 AND superseded_at IS NULL RETURNING id",
@@ -1142,11 +1172,9 @@ pub async fn delete(
         "UPDATE facts f SET invalidated_at = now()
           WHERE f.kb_id = $1 AND f.invalidated_at IS NULL AND f.id = ANY($3)
             AND EXISTS (SELECT 1 FROM fact_evidence fe
-                        JOIN chunks c ON c.id = fe.chunk_id
-                        WHERE fe.fact_id = f.id AND c.document_id = $2)
+                        WHERE fe.fact_id = f.id AND fe.document_id = $2)
             AND NOT EXISTS (SELECT 1 FROM fact_evidence fe
-                            JOIN chunks c ON c.id = fe.chunk_id
-                            JOIN documents d ON d.id = c.document_id
+                            JOIN documents d ON d.id = fe.document_id
                             WHERE fe.fact_id = f.id AND d.deleted_at IS NULL)
             -- 实体的本名不随文档走（0041）：建实体时就记下了这条名字事实，这篇文档只是
             -- 给它补过出处。删掉出处，实体还叫这个名字，名字栏里不能少了它
@@ -1239,8 +1267,7 @@ async fn reattest_tx(
         "UPDATE facts f SET attested_from = e.first
            FROM (SELECT fe.fact_id, min(d.doc_time) AS first
                    FROM fact_evidence fe
-                   JOIN chunks c ON c.id = fe.chunk_id
-                   JOIN documents d ON d.id = c.document_id
+                   JOIN documents d ON d.id = fe.document_id
                   WHERE fe.fact_id = ANY($1) AND d.deleted_at IS NULL AND d.doc_time IS NOT NULL
                   GROUP BY fe.fact_id) e
           WHERE f.id = e.fact_id AND f.invalidated_at IS NULL AND f.layer <> 'open'
@@ -1271,8 +1298,7 @@ async fn lock_cited_timelines(
 ) -> AppResult<(Vec<Uuid>, Vec<crate::temporal::Timeline>)> {
     let cited_sql = "SELECT DISTINCT f.id FROM facts f
                        JOIN fact_evidence fe ON fe.fact_id = f.id
-                       JOIN chunks c ON c.id = fe.chunk_id
-                      WHERE f.kb_id = $1 AND f.invalidated_at IS NULL AND c.document_id = $2";
+                      WHERE f.kb_id = $1 AND f.invalidated_at IS NULL AND fe.document_id = $2";
     let cited: Vec<Uuid> = sqlx::query_scalar(cited_sql)
         .bind(kb_id)
         .bind(document_id)
@@ -1316,10 +1342,14 @@ async fn restore_tx(
     id: Uuid,
 ) -> AppResult<Document> {
     lock_document_source_tx(tx, id).await?;
-    sqlx::query("SELECT id FROM documents WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
+    // 文档和这次删除作废的事实共用同一个事务时间，清墓碑前先记住它。
+    let deleted_at = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+        "SELECT deleted_at FROM documents WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten();
     let row: Option<(Uuid, Vec<Uuid>, Vec<Uuid>)> = sqlx::query_as(
         "SELECT id, invalidated_facts, superseded_chunks FROM document_deletions
           WHERE document_id = $1 AND kb_id = $2 AND reverted_at IS NULL
@@ -1354,6 +1384,27 @@ async fn restore_tx(
     if hit.rows_affected() == 0 {
         return Err(AppError::Conflict("Document is not deleted".into()));
     }
+    // 删除时被停下的抽取，恢复后要重新排上：不然文档停在 queued/extracting、
+    // 任务却已 failed，再也没有人抽它。别的状态（没有抽取、抽完了）不凭空排一份
+    let graph_status: Option<String> =
+        sqlx::query_scalar("SELECT graph_status FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+    if matches!(graph_status.as_deref(), Some("queued" | "extracting")) {
+        sqlx::query(
+            "UPDATE documents SET graph_status = 'queued', graph_error = NULL, updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        crate::jobs::enqueue_extraction_tx(
+            tx,
+            serde_json::json!({ "document_id": id, "proposed_by": null, "proposed_token": null }),
+        )
+        .await?;
+    }
     sqlx::query("UPDATE chunks SET superseded_at = NULL WHERE id = ANY($1)")
         .bind(&chunk_ids)
         .execute(&mut **tx)
@@ -1363,8 +1414,7 @@ async fn restore_tx(
     let shared: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
         "SELECT DISTINCT f.id, f.invalidated_at FROM facts f
            JOIN fact_evidence fe ON fe.fact_id = f.id
-           JOIN chunks c ON c.id = fe.chunk_id
-          WHERE f.kb_id = $1 AND c.document_id = $2 AND f.invalidated_at IS NOT NULL
+          WHERE f.kb_id = $1 AND fe.document_id = $2 AND f.invalidated_at IS NOT NULL
             AND EXISTS (SELECT 1 FROM document_deletions dd
                          JOIN documents d ON d.id = dd.document_id
                         WHERE dd.kb_id = $1 AND dd.reverted_at IS NULL
@@ -1383,12 +1433,13 @@ async fn restore_tx(
     sqlx::query(
         "UPDATE facts SET invalidated_at = NULL
           WHERE invalidated_at IS NOT NULL
-            AND (id = ANY($1) OR (id, invalidated_at) IN
+            AND ((id = ANY($1) AND invalidated_at = $4) OR (id, invalidated_at) IN
                  (SELECT * FROM unnest($2::uuid[], $3::timestamptz[])))",
     )
     .bind(&fact_ids)
     .bind(&shared_ids)
     .bind(&shared_stamps)
+    .bind(deleted_at)
     .execute(&mut **tx)
     .await?;
     let touched: Vec<Uuid> = cited.iter().chain(&restored).copied().collect();
@@ -1649,6 +1700,10 @@ async fn replace_chunks_for_snapshot(
     // 而省掉的是两者里更小的那一半：块的**正文**本来就留着（版本回放要它），
     // 一条 1024 维向量不过几 KB。代价却是历史整段搜不出来——记录轴倒得回去，
     // 检索却只认现在，as-of 检索一开口就是空的。
+    //
+    // 缺省如此。每次同步都整批重推的大库里，3072 维的向量才是大的那一半，部署可以设
+    // `UTOPIA_SUPERSEDED_VECTOR_DAYS`，让 `retention::prune_superseded` 每天清掉被取代
+    // 超过那么多天的向量；行与正文照旧留着（0019 的修订）。
     sqlx::query(
         "UPDATE chunks SET superseded_at = now()
          WHERE document_id = $1 AND superseded_at IS NULL AND NOT (id = ANY($2))",
@@ -1724,15 +1779,8 @@ pub async fn queue_extraction_one(pool: &PgPool, document_id: Uuid) -> AppResult
     .bind(document_id)
     .execute(&mut *tx)
     .await?;
-    let (job_id,): (i64,) = sqlx::query_as(
-        "INSERT INTO jobs (kind, payload)
-         VALUES ('extract_document', jsonb_build_object('document_id', $1::text))
-         RETURNING id",
-    )
-    .bind(document_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    crate::jobs::notify_worker_tx(&mut tx).await?;
+    let payload = serde_json::json!({ "document_id": document_id });
+    let job_id = crate::jobs::enqueue_extraction_tx(&mut tx, payload).await?;
     tx.commit().await?;
     Ok(job_id)
 }
@@ -1869,12 +1917,16 @@ async fn set_embeddings_for_input(
 /// 次序在外层再排一遍（`vector_index::RESORT`）：`relaxed_order` 下索引给的次序
 /// 只是大致按距离，而距离并列时精确路径和 HNSW 各排各的——同一问两种计划回的
 /// 居首不同（#652）。并列由 id 定
+///
+/// `documents`：只在这些文档的块里找。条件在近邻 CTE 里面，`LIMIT` 数的就只是
+/// 允许的块；放到外层，库里别的块会先占满名额
 pub async fn vector_search(
     pool: &PgPool,
     kb_id: Uuid,
     embedding: &[f32],
     limit: i64,
     as_of: Option<DateTime<Utc>>,
+    documents: Option<&[Uuid]>,
 ) -> AppResult<Vec<Uuid>> {
     let dims = embedding.len();
     if dims == 0 {
@@ -1882,17 +1934,22 @@ pub async fn vector_search(
     }
     let query_vec = Vector::from(embedding.to_vec());
     let mut tx = pool.begin().await?;
-    crate::vector_index::relaxed_order(pool, &mut tx).await?;
+    crate::vector_index::relaxed_order(&mut tx).await?;
     let rows: Vec<(Uuid,)> = sqlx::query_as(&format!(
         "WITH nearest AS MATERIALIZED (
              SELECT id, {distance} AS distance FROM chunks c
              WHERE c.kb_id = $1 AND c.embedding IS NOT NULL AND {live}
-               AND {same_dims}
+               AND {same_dims}{only}
              ORDER BY {distance}
              LIMIT $3
          )
          SELECT id FROM nearest ORDER BY {resort}",
         live = crate::record_axis::chunk_live_at("c", as_of.map(|_| 4)),
+        only = if documents.is_some() {
+            " AND c.document_id = ANY($5)"
+        } else {
+            ""
+        },
         same_dims = crate::vector_index::same_dims("c.embedding", dims),
         distance = crate::vector_index::distance("c.embedding", 2, dims),
         resort = crate::vector_index::RESORT,
@@ -1901,13 +1958,38 @@ pub async fn vector_search(
     .bind(&query_vec)
     .bind(limit)
     .bind(as_of)
+    .bind(documents)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
-/// 按 id 集合取分块（带文档名），保持传入顺序。
+/// 检索按来源过滤时允许的文档：库里这个来源当时活着的文档，给了 `key_prefix` 就只要
+/// `external_key` 以它开头的。比较用 `starts_with`：路径里的 `_` 和 `%` 进了 LIKE 就是通配符
+pub async fn ids_in_source(
+    pool: &PgPool,
+    kb_id: Uuid,
+    source_id: Uuid,
+    key_prefix: Option<&str>,
+    as_of: Option<DateTime<Utc>>,
+) -> AppResult<Vec<Uuid>> {
+    let rows: Vec<(Uuid,)> = sqlx::query_as(&format!(
+        "SELECT d.id FROM documents d
+         WHERE d.kb_id = $1 AND d.source_id = $2 AND {doc_live}
+           AND ($3::text IS NULL OR starts_with(d.external_key, $3))",
+        doc_live = crate::record_axis::document_live_at("d", as_of.map(|_| 4)),
+    ))
+    .bind(kb_id)
+    .bind(source_id)
+    .bind(key_prefix)
+    .bind(as_of)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// 按 id 集合取分块（带文档名与来源），保持传入顺序。
 ///
 /// `as_of`：记录轴（0019）——那一刻还活着的块、还没被删的文档。文档的删除
 /// 同样是记录轴上的事件（#268 留了墓碑），所以两个条件一起倒。
@@ -1916,10 +1998,12 @@ pub async fn chunks_by_ids(
     kb_id: Uuid,
     ids: &[Uuid],
     as_of: Option<DateTime<Utc>>,
-) -> AppResult<Vec<ChunkView>> {
-    let rows: Vec<ChunkView> = sqlx::query_as(&format!(
-        "SELECT c.id, c.document_id, c.seq, c.text, d.filename
+) -> AppResult<Vec<SourcedChunk>> {
+    let rows: Vec<SourcedChunk> = sqlx::query_as(&format!(
+        "SELECT c.id, c.document_id, c.seq, c.text, d.filename, d.source_id,
+                s.kind AS source_kind, d.external_key
          FROM chunks c JOIN documents d ON d.id = c.document_id
+         LEFT JOIN sources s ON s.id = d.source_id
          WHERE c.kb_id = $1 AND c.id = ANY($2)
            AND {live} AND {doc_live}",
         live = crate::record_axis::chunk_live_at("c", as_of.map(|_| 3)),
@@ -1931,8 +2015,8 @@ pub async fn chunks_by_ids(
     .fetch_all(pool)
     .await?;
     // 恢复 RRF 排名顺序
-    let mut by_id: std::collections::HashMap<Uuid, ChunkView> =
-        rows.into_iter().map(|c| (c.id, c)).collect();
+    let mut by_id: std::collections::HashMap<Uuid, SourcedChunk> =
+        rows.into_iter().map(|c| (c.chunk.id, c)).collect();
     Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
 }
 
@@ -2012,31 +2096,13 @@ pub async fn queue_extraction(
     .bind(&ids)
     .execute(&mut *tx)
     .await?;
-    // payload 形状与 jobs::enqueue(json!({"document_id": id})) 一致：uuid 序列化为字符串
-    sqlx::query(
-        "INSERT INTO jobs (kind, payload)
-         SELECT 'extract_document', jsonb_build_object('document_id', id::text)
-         FROM unnest($1::uuid[]) AS t(id)",
-    )
-    .bind(&ids)
-    .execute(&mut *tx)
-    .await?;
-    crate::jobs::notify_worker_tx(&mut tx).await?;
+    let payloads: Vec<_> = ids
+        .iter()
+        .map(|id| serde_json::json!({ "document_id": id }))
+        .collect();
+    crate::jobs::enqueue_extractions_tx(&mut tx, &payloads).await?;
     tx.commit().await?;
     Ok(ids)
-}
-
-/// 抽取失败：状态与原因一起落库，界面才有东西可展示。
-pub async fn set_graph_failed(pool: &PgPool, id: Uuid, error: &str) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE documents SET graph_status = 'failed', graph_error = $2, updated_at = now()
-         WHERE id = $1",
-    )
-    .bind(id)
-    .bind(error)
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 /// 抽取任务的所有权凭证：每次"开始新一轮抽取"自增。

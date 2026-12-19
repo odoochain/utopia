@@ -20,6 +20,9 @@ pub struct AppEvent {
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
+    /// 工具调用、图的读路由与分块检索走这个池：连接数有限，每条语句有 `statement_timeout`，慢读占不满主池。
+    /// 认证、审计行和一切写入留在 `pool`
+    pub interactive_pool: PgPool,
     pub jwt_secret: String,
     pub search: Arc<SearchIndex>,
     /// Charter（内置文档）内存索引：chat 的 search_docs 工具用
@@ -27,6 +30,7 @@ pub struct AppState {
     /// 原始文件字节的存取接缝（内容寻址，key = sha256）；当前实现为本地磁盘
     pub blob: Arc<dyn crate::blob::BlobStore>,
     pub open_registration: bool,
+    pub password_login: bool,
     /// 强制 Secure cookie（配置项）；未强制时按请求的 X-Forwarded-Proto 逐次判定
     pub cookie_secure: bool,
     /// 分块预算，见 `AppConfig::chunk_tokens`
@@ -48,6 +52,13 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn with_interactive_pool(self, interactive_pool: PgPool) -> Self {
+        Self {
+            interactive_pool,
+            ..self
+        }
+    }
+
     /// `jwt_secret` 由入口解析：环境变量给了就是它，否则是库里那条（首启时生成）。
     /// 不从 cfg 里取，是因为到这一步它必须已经是确定的一个值，而不是 Option。
     pub fn new(
@@ -60,12 +71,14 @@ impl AppState {
         let data_dir = PathBuf::from(&cfg.data_dir);
         let blob = Arc::new(crate::blob::LocalBlobStore::new(data_dir.join("files")));
         Self {
+            interactive_pool: pool.clone(),
             pool,
             jwt_secret,
             search,
             docs: Arc::new(crate::docs_corpus::build_index()),
             blob,
             open_registration: cfg.open_registration,
+            password_login: cfg.password_login,
             cookie_secure: cfg.cookie_secure,
             chunk_tokens: cfg.chunk_tokens,
             extract_known_in_prompt: cfg.extract_known_in_prompt,

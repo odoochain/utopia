@@ -10,7 +10,9 @@ import {
   ArrowLeftRight,
   ArrowRight,
   CheckCheck,
+  ChevronDown,
   ChevronRight,
+  Download,
   Inbox,
   Link2,
   Network,
@@ -39,9 +41,13 @@ import {
   type UniquenessCandidate,
 } from "../api";
 import { OntologyTables, treeParent } from "./ontologyTables";
+import { normalizeLabel } from "./normalizeLabel";
+import { attributeDetails } from "./ontologyImportPreview";
 import { S } from "../i18n";
 import { useKb } from "../kb";
 import { toast } from "../toast";
+import { EvidenceCard } from "../components/EvidenceCard";
+import { fmtObjectValue } from "../objectValue";
 import { OntologySchemaGraph, type SchemaSelection } from "./OntologySchemaGraph";
 import { RulesPanel } from "./RulesPanel";
 import { OntologyRegressionsPanel } from "./OntologyRegressionsPanel";
@@ -50,16 +56,21 @@ import {
   ClassDialog,
   ConnectDialog,
   PropertyDialog,
+  parentOptions,
 } from "./ontologyDialogs";
 import {
   Button,
   Chip,
+  DangerConfirm,
   Dialog,
   Disclosure,
+  Field,
+  FormDialog,
   IconButton,
   Input,
   LinkButton,
   Loading,
+  MultiSearchSelect,
   PageHeader,
   Pager,
   RAIL_CLS,
@@ -67,6 +78,7 @@ import {
   RailItem,
   Row,
   Segmented,
+  SettingsCard,
   SkeletonRows,
   Spinner,
   Status,
@@ -74,6 +86,7 @@ import {
   THead,
   Table,
   Td,
+  Textarea,
   Th,
   Tr,
   chipLike,
@@ -172,6 +185,8 @@ export function Ontology() {
   const [panelTab, setPanelTab] = useState<
     "definition" | "relations" | "attributes" | "instances"
   >("definition");
+  /** 关系/属性面板的段：定义（原样）与实例（以它为谓词的事实页） */
+  const [relTab, setRelTab] = useState<"definition" | "instances">("definition");
   /** 正在退场的那次选择：面板演完 `u-dock-out` 再卸载，而不是一下子消失 */
   const [exitingSel, setExitingSel] = useState<Sel>(null);
   // **当前选中从 ref 里取，不从闭包里取。** 模式图注册 sigma 事件的 effect
@@ -561,13 +576,7 @@ export function Ontology() {
               relationTypes={relation_types}
               onOpenClass={(t) => setSel({ kind: "class", id: t.id })}
               onOpenProperty={(r) => setSel({ kind: "relation", id: r.id })}
-              onOpenAttribute={(a) =>
-                setEdit({
-                  kind: "attribute",
-                  typeId: a.domains[0] ?? "",
-                  existing: a,
-                })
-              }
+              onOpenAttribute={(a) => setSel({ kind: "relation", id: a.id })}
               onSeeInstances={(t) => {
                 setPanelTab("instances");
                 setSel({ kind: "class", id: t.id });
@@ -697,9 +706,7 @@ export function Ontology() {
               <div className={panelTab === "attributes" ? "" : "hidden"}>
                 <AttributesCard
                   attributes={classAttributes}
-                  onEdit={(a) =>
-                    setEdit({ kind: "attribute", typeId: selectedClass.id, existing: a })
-                  }
+                  onOpen={(a) => setSel({ kind: "relation", id: a.id })}
                   onNew={() =>
                     setEdit({ kind: "attribute", typeId: selectedClass.id, existing: null })
                   }
@@ -719,7 +726,17 @@ export function Ontology() {
                   size="sm"
                   label={S.ontology.editProperty}
                   onClick={() =>
-                    setEdit({ kind: "property", existing: selectedProp, initialDomain: null })
+                    selectedProp.kind === "attribute"
+                      ? setEdit({
+                          kind: "attribute",
+                          typeId: selectedProp.domains[0] ?? null,
+                          existing: selectedProp,
+                        })
+                      : setEdit({
+                          kind: "property",
+                          existing: selectedProp,
+                          initialDomain: null,
+                        })
                   }
                 >
                   <Pencil size={13} />
@@ -732,12 +749,40 @@ export function Ontology() {
                   builtin={selectedProp.builtin}
                 />
               }
+              tabs={
+                <Segmented
+                  fill
+                  size="sm"
+                  value={relTab}
+                  onChange={setRelTab}
+                  options={[
+                    {
+                      value: "definition",
+                      label: S.ontology.schemaTabDefinition,
+                    },
+                    {
+                      value: "instances",
+                      label: S.ontology.schemaTabInstances,
+                    },
+                  ]}
+                />
+              }
             >
-              <PropertyDefinition
-                rel={selectedProp}
-                allTypes={entity_types}
-                allRelations={relations}
-              />
+              {/* 两段用 hidden 藏：实例页翻到的第几页，切回定义页时还在 */}
+              <div className={relTab === "definition" ? "" : "hidden"}>
+                <PropertyDefinition
+                  rel={selectedProp}
+                  allTypes={entity_types}
+                  allRelations={relations}
+                />
+              </div>
+              <div className={relTab === "instances" ? "" : "hidden"}>
+                <RelationInstancesCard
+                  kbId={kb.id}
+                  relId={selectedProp.id}
+                  kind={selectedProp.kind}
+                />
+              </div>
             </DockedPanel>
           )}
         </div>
@@ -771,6 +816,7 @@ export function Ontology() {
           existing={edit.existing}
           allTypes={entity_types}
           allRelations={relations}
+          allAttributes={relation_types.filter((r) => r.kind === "attribute")}
           initialDomain={edit.initialDomain}
           onClose={() => setEdit(null)}
           onSaved={(createdId) => {
@@ -913,15 +959,16 @@ function PanelHeader({
   );
 }
 
-/* ---------- 实例列表：选中类的实体（服务端分页，点击进图谱） ---------- */
+/* ---------- 实例列表：选中类的实体（服务端分页，行内展开事实与证据，点击进图谱） ---------- */
 
 function InstancesCard({ kbId, type }: { kbId: string; type: EntityTypeView }) {
   const PER = 12;
   const [page, setPage] = useState(0);
+  const [openId, setOpenId] = useState<string | null>(null);
   useEffect(() => setPage(0), [type.id]);
   const q = useQuery({
-    queryKey: ["type-entities", kbId, type.id, page],
-    queryFn: () => api.typeEntities(kbId, type.id, page, PER),
+    queryKey: ["type-entity-evidence", kbId, type.id, page],
+    queryFn: () => api.typeEntityEvidence(kbId, type.id, page, PER),
   });
   const total = q.data?.total ?? 0;
   const rows = q.data?.entities ?? [];
@@ -933,24 +980,151 @@ function InstancesCard({ kbId, type }: { kbId: string; type: EntityTypeView }) {
     // 平铺在面板里：面板已经是一块面，里面不再套卡片
     <div>
       <div>
-        {rows.map((e) => (
-          <Link
-            key={e.id}
-            to="/kb/$kbId/graph"
-            params={{ kbId }}
-            search={{ entity: e.id }}
-            className={cn(rowClass(), "-mx-2")}
-          >
-            <span
-              className={`h-2 w-2 shrink-0 ${type.shape === "square" ? "scale-90" : "rounded-full"}`}
-              style={{ background: type.color }}
-            />
-            <span className="truncate">{e.name}</span>
-            <span className={cn("u-num", ROW_TRAILING)}>
-              {S.ontology.instanceFacts(e.fact_count)}
-            </span>
-          </Link>
-        ))}
+        {rows.map((e) => {
+          const open = openId === e.id;
+          return (
+            <div key={e.id} className="-mx-2">
+              {/* 一行两段：整行点名字跳图谱（旧行为保留），行尾小把手展开事实与证据 */}
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => setOpenId(open ? null : e.id)}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Enter") setOpenId(open ? null : e.id);
+                }}
+                className={rowClass()}
+              >
+                <Link
+                  to="/kb/$kbId/graph"
+                  params={{ kbId }}
+                  search={{ entity: e.id }}
+                  onClick={(ev) => ev.stopPropagation()}
+                  className={cn("flex min-w-0 flex-1 items-center gap-2", "text-inherit")}
+                  title={S.ontology.schemaInstanceMore}
+                >
+                  <span
+                    className={`h-2 w-2 shrink-0 ${type.shape === "square" ? "scale-90" : "rounded-full"}`}
+                    style={{ background: type.color }}
+                  />
+                  <span className="truncate">{e.name}</span>
+                </Link>
+                <span className={cn("u-num", ROW_TRAILING)}>
+                  {S.ontology.instanceFacts(e.fact_count)}
+                </span>
+                <span className={cn("shrink-0 text-ink-2")}>
+                  {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                </span>
+              </div>
+              {/* 展开的事实与证据：一个实例几条事实，每条一张证据卡 */}
+              {open && (
+                <div className="ml-4 border-l border-line py-1 pl-2 pr-1">
+                  {e.facts.length === 0 && (
+                    <p className="text-small text-ink-2">{S.ontology.schemaNoFacts}</p>
+                  )}
+                  {e.facts.map((f) => (
+                    <div key={f.id} className="py-1">
+                      <div className="flex items-start gap-2">
+                        <span className="shrink-0 pt-1 text-violet">
+                          {f.direction === "out" ? (
+                            <ArrowRight size={12} />
+                          ) : (
+                            <ArrowLeft size={12} />
+                          )}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="text-small text-ink">
+                            {f.predicate_label ?? f.predicate_key ?? "…"}
+                          </span>{" "}
+                          <span className="text-small text-ink-2">
+                            {f.object_value
+                              ? fmtObjectValue(f.object_value)
+                              : f.other_name ?? f.other_id}
+                          </span>
+                        </span>
+                      </div>
+                      {f.evidence ? (
+                        <div className="mt-1 ml-4">
+                          <EvidenceCard kbId={kbId} fact={f} evidence={f.evidence} />
+                        </div>
+                      ) : (
+                        <p className="ml-4 text-fine text-ink-2">{S.graph.noEvidence}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      <Pager total={total} pageSize={PER} page={page} onPage={setPage} />
+    </div>
+  );
+}
+
+/* ---------- 关系实例列表：以它为谓词的事实（服务端分页，行内展开证据） ---------- */
+
+function RelationInstancesCard({
+  kbId,
+  relId,
+  kind,
+}: {
+  kbId: string;
+  relId: string;
+  kind: "relation" | "attribute";
+}) {
+  const PER = 12;
+  const [page, setPage] = useState(0);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const q = useQuery({
+    queryKey: ["relation-facts", kbId, relId, page],
+    queryFn: () => api.relationFactsEvidence(kbId, relId, page, PER),
+  });
+  const total = q.data?.total ?? 0;
+  const rows = q.data?.facts ?? [];
+  // 没有实例就说一句，不顶同名的标题
+  if (!q.isPending && total === 0)
+    return <p className="text-small text-ink-2">{S.ontology.schemaNoInstances}</p>;
+
+  return (
+    <div>
+      <div>
+        {rows.map((f) => {
+          const open = openId === f.id;
+          return (
+            <div key={f.id}>
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => setOpenId(open ? null : f.id)}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Enter") setOpenId(open ? null : f.id);
+                }}
+                className={cn(rowClass(), "-mx-2")}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="text-ink">{f.subject_name ?? "…"}</span>{" "}
+                  <span className="text-ink-2">{f.predicate_label ?? f.predicate_key ?? "…"}</span>{" "}
+                  <span className="text-ink">
+                    {f.object_value ? fmtObjectValue(f.object_value) : f.other_name ?? f.other_id}
+                  </span>
+                </span>
+                <span className={cn("shrink-0 text-ink-2")}>
+                  {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                </span>
+              </div>
+              {open && (
+                <div className="ml-4 border-l border-line py-1 pl-2 pr-1">
+                  {f.evidence ? (
+                    <EvidenceCard kbId={kbId} fact={f} evidence={f.evidence} />
+                  ) : (
+                    <p className="text-fine text-ink-2">{S.graph.noEvidence}</p>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
       <Pager total={total} pageSize={PER} page={page} onPage={setPage} />
     </div>
@@ -1088,11 +1262,11 @@ function RelationshipsCard({
 
 function AttributesCard({
   attributes,
-  onEdit,
+  onOpen,
   onNew,
 }: {
   attributes: RelationTypeView[];
-  onEdit: (attribute: RelationTypeView) => void;
+  onOpen: (attribute: RelationTypeView) => void;
   onNew: () => void;
 }) {
   return (
@@ -1106,7 +1280,7 @@ function AttributesCard({
             key={a.id}
             className="-mx-2"
             trailing={<span className="u-num">{S.ontology.usage(a.usage)}</span>}
-            onClick={() => onEdit(a)}
+            onClick={() => onOpen(a)}
           >
             <span className="flex items-center gap-2">
               <span className="truncate">{a.label}</span>
@@ -2121,6 +2295,17 @@ function MissesPanel({
     queryKey: ["questionReport", kbId],
     queryFn: () => api.questionReport(kbId),
   }).data?.uncovered;
+  // 后台还在跑什么（任务18）：有对齐在跑时提示「现在提案可能不完整」；跑完再提才全
+  const background = useQuery({
+    queryKey: ["activeJobs", kbId],
+    queryFn: () => api.activeJobs(kbId),
+    refetchInterval: 15_000,
+  });
+  const backgroundData = background.data;
+  const alignmentActive =
+    (backgroundData?.active ?? []).some((j) =>
+      j.kind === "align_types" || j.kind === "align_phrases"
+    ) || false;
   const [proposals, setProposals] = useState<OntologyProposals | null>(null);
   // 叫了代理之后等它：任务在后台跑，隔几秒看一眼库里有没有新提案（0061）。
   // 记的是叫它那一刻提案的条数——多出来了就是它答完了；两分钟没动静就不等了
@@ -2172,6 +2357,29 @@ function MissesPanel({
           [section]: (prev[section] ?? []).filter((x) => x.key !== key),
         },
     );
+  // 任务18：label 轻归一化（去空格、全角括号转半角）后精确匹配，查出已有同名条目。
+  // 不做语义近似——那是短语对齐的向量归并职责，这里只挡"一字不差"的重复
+  // 同名检查要对照本体当前的类与属性（关系表里 attribute 也在一起），单独拉一份
+  const ontologyForDup = useQuery({
+    queryKey: ["ontology", kbId],
+    queryFn: () => api.ontology(kbId),
+  });
+  const entity_types = ontologyForDup.data?.entity_types ?? [];
+  const relation_types = ontologyForDup.data?.relation_types ?? [];
+  const duplicatesOf = (
+    section: Section,
+    label: string,
+  ): { key: string; label: string }[] => {
+    const norm = normalizeLabel(label);
+    if (section === "entity_types") {
+      return entity_types
+        .filter((t) => normalizeLabel(t.label) === norm)
+        .map((t) => ({ key: t.key, label: t.label }));
+    }
+    return relation_types
+      .filter((r) => normalizeLabel(r.label) === norm)
+      .map((r) => ({ key: r.key, label: r.label }));
+  };
   // 拒绝连理由：改状态不删行，理由下一轮代理读得到（0061）
   const rejectProposal = useMutation({
     mutationFn: ({
@@ -2195,26 +2403,93 @@ function MissesPanel({
   };
   // 采纳走服务端一个端点：建类或属性（或写下人的绑定）、标记提案、排对齐（0061 决定 3）
   const adopt = useMutation({
-    mutationFn: ({ section, key }: { section: Section; key: string }) =>
-      api.adoptProposal(kbId, section, key),
-    onSuccess: (_d, v) => {
-      toast.success(v.section === "map_to" ? S.toast.saved : S.toast.added);
+    mutationFn: ({
+      section,
+      key,
+      edits,
+    }: {
+      section: Section;
+      key: string;
+      edits?: {
+        label?: string;
+        description?: string;
+        datatype?: string;
+        domains?: string[];
+        ranges?: string[];
+        parents?: string[];
+      };
+    }) => api.adoptProposal(kbId, section, key, edits),
+    onSuccess: (d, v) => {
+      // 复用时有人在代理读过之后另定了的，照人的留着没写：说一声，不然卡片一走像是全写了
+      if (d.skipped.length > 0) toast.info(S.ontology.adoptKept(d.skipped.length));
+      else toast.success(v.section === "map_to" ? S.toast.saved : S.toast.added);
       drop(v.section, v.key);
       onChanged();
     },
     onError,
   });
+  // 「修改后采纳」弹窗的当前提案：三种 section 只编辑共有的几格（label / description），
+  // 属性额外能改 domains——采纳前把它挂对类，免得采纳完再回头编辑
+  const [editing, setEditing] = useState<{
+    section: Section;
+    key: string;
+    label: string;
+    description: string;
+    domains: string[];
+  } | null>(null);
+  const [editDomains, setEditDomains] = useState<string[]>([]);
+  // 任务18 块3：点「加入」时若已有同名条目，先弹确认而不是直接建——平台不会自动合并，
+  // 误建的重复只能事后手工清。确认仍要建才走 adopt。编辑弹窗里改过 label 的同名确认
+  // 会带着 edits 一起进来，确认后带着编辑内容采纳
+  const [dupWarn, setDupWarn] = useState<{
+    section: Section;
+    key: string;
+    keys: string[];
+    edits?: { label: string; description: string; domains: string[] };
+  } | null>(null);
+  const adoptOrWarn = (section: Section, key: string) => {
+    const p = (proposals?.[section] ?? []).find((x) => x.key === key);
+    if (!p) return;
+    // 「用已有的」不新建元素，只是把形状绑到已有条目上——没有重复风险，不弹预警。
+    // 只有新建（类/关系/属性）才检查同名
+    const dups = section === "map_to" ? [] : p.label ? duplicatesOf(section, p.label) : [];
+    if (dups.length === 0) {
+      adopt.mutate({ section, key });
+      return;
+    }
+    setDupWarn({ section, key, keys: dups.map((d) => d.key) });
+  };
   const actions = (section: Section, key: string, label: string) => (
     <>
       <Button
         variant="primary"
         size="sm"
         className="ml-auto"
-        onClick={() => adopt.mutate({ section, key })}
+        onClick={() => adoptOrWarn(section, key)}
         disabled={adopt.isPending}
       >
         {label}
       </Button>
+      {section === "attribute_types" ? (
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => {
+            const p = (proposals?.[section] ?? []).find((x) => x.key === key);
+            setEditDomains(p?.domains ?? []);
+            setEditing({
+              section,
+              key,
+              label: p?.label ?? "",
+              description: p?.description ?? "",
+              domains: p?.domains ?? [],
+            });
+          }}
+          disabled={adopt.isPending}
+        >
+          {S.ontology.editProposal}
+        </Button>
+      ) : null}
       <Button
         size="sm"
         variant="secondary"
@@ -2244,6 +2519,20 @@ function MissesPanel({
           </Button>
         }
       />
+
+      {/* 后台在跑什么（任务18）：对齐没完时提案会缺 domain / 缺关系，先说清楚再让人点 */}
+      {backgroundData && (
+        <p className="text-body text-ink-2">
+          {alignmentActive
+            ? awaitingAgent
+              ? S.ontology.alignRunningWithAgent
+              : S.ontology.alignRunning(
+                  backgroundData.bindings.kind_words.bound ?? 0,
+                  backgroundData.bindings.phrases.bound ?? 0,
+                )
+            : S.ontology.alignDone}
+        </p>
+      )}
 
       {/* 两个数还没取回来时不说话：先说一句「没有在等的」再改口，比空着更糟 */}
       {uncovered && (
@@ -2286,6 +2575,17 @@ function MissesPanel({
                 <Chip tone="info">C</Chip>
                 <span className="font-mono text-ink-2">{p.key}</span>
                 <span className="text-ink">{p.label}</span>
+                {(() => {
+                  const dups = duplicatesOf("entity_types", p.label);
+                  return dups.length > 0 ? (
+                    <Chip
+                      tone="warn"
+                      title={S.ontology.dupKeysTitle(dups.map((d) => d.key))}
+                    >
+                      {S.ontology.dupBadge(dups.length)}
+                    </Chip>
+                  ) : null;
+                })()}
                 {p.reason && (
                   <span className="text-small text-ink-2 truncate">{p.reason}</span>
                 )}
@@ -2298,6 +2598,17 @@ function MissesPanel({
                 <Chip tone="violet">P</Chip>
                 <span className="font-mono text-ink-2">{p.key}</span>
                 <span className="text-ink">{p.label}</span>
+                {(() => {
+                  const dups = duplicatesOf("relation_types", p.label);
+                  return dups.length > 0 ? (
+                    <Chip
+                      tone="warn"
+                      title={S.ontology.dupKeysTitle(dups.map((d) => d.key))}
+                    >
+                      {S.ontology.dupBadge(dups.length)}
+                    </Chip>
+                  ) : null;
+                })()}
                 {p.temporal && <Chip tone="neutral">{p.temporal}</Chip>}
                 {p.reason && (
                   <span className="text-small text-ink-2 truncate">{p.reason}</span>
@@ -2312,6 +2623,17 @@ function MissesPanel({
                 <Chip tone="warn">A</Chip>
                 <span className="font-mono text-ink-2">{p.key}</span>
                 <span className="text-ink">{p.label}</span>
+                {(() => {
+                  const dups = duplicatesOf("attribute_types", p.label);
+                  return dups.length > 0 ? (
+                    <Chip
+                      tone="warn"
+                      title={S.ontology.dupKeysTitle(dups.map((d) => d.key))}
+                    >
+                      {S.ontology.dupBadge(dups.length)}
+                    </Chip>
+                  ) : null;
+                })()}
                 <Chip tone="neutral">{p.datatype ?? "text"}</Chip>
                 {p.unit && <Chip tone="neutral">{p.unit}</Chip>}
                 {p.reason && (
@@ -2327,7 +2649,149 @@ function MissesPanel({
           </div>
         </div>
       )}
+      {dupWarn && (
+        <DangerConfirm
+          title={S.ontology.dupBadge(dupWarn.keys.length)}
+          hint={S.ontology.dupConfirm(dupWarn.keys.length, dupWarn.keys.join("、"))}
+          confirmLabel={S.ontology.dupKeepNew}
+          cancelLabel={S.graph.editCancel}
+          busy={adopt.isPending}
+          onConfirm={() => {
+            adopt.mutate(
+              dupWarn.edits
+                ? {
+                    section: dupWarn.section,
+                    key: dupWarn.key,
+                    edits: dupWarn.edits,
+                  }
+                : { section: dupWarn.section, key: dupWarn.key },
+            );
+            setDupWarn(null);
+            setEditing(null);
+          }}
+          onCancel={() => setDupWarn(null)}
+        />
+      )}
+      {editing && (
+        <AdoptEditDialog
+          kbId={kbId}
+          proposal={editing}
+          domains={editDomains}
+          setDomains={setEditDomains}
+          busy={adopt.isPending}
+          onClose={() => setEditing(null)}
+          onAdopt={(label, description, domains) => {
+            // 编辑改过的 label 同样过同名检查（review 意见）：直接采纳会绕过「加入」的预警
+            const dups = duplicatesOf(editing.section, label);
+            if (dups.length > 0) {
+              setDupWarn({
+                section: editing.section,
+                key: editing.key,
+                keys: dups.map((d) => d.key),
+                edits: { label, description, domains },
+              });
+              return;
+            }
+            adopt.mutate({
+              section: editing.section,
+              key: editing.key,
+              edits: { label, description, domains },
+            });
+            setEditing(null);
+          }}
+          onError={onError}
+        />
+      )}
     </div>
+  );
+}
+
+/** 采纳前的编辑弹窗：属性提案可以在这里把 domains 挂对类，再带着人改过的几格采纳 */
+function AdoptEditDialog({
+  kbId,
+  proposal,
+  domains,
+  setDomains,
+  busy,
+  onClose,
+  onAdopt,
+  onError,
+}: {
+  kbId: string;
+  proposal: {
+    section: string;
+    key: string;
+    label: string;
+    description: string;
+    domains: string[];
+  };
+  domains: string[];
+  setDomains: React.Dispatch<React.SetStateAction<string[]>>;
+  busy: boolean;
+  onClose: () => void;
+  onAdopt: (label: string, description: string, domains: string[]) => void;
+  onError: (e: unknown) => void;
+}) {
+  const [label, setLabel] = useState(proposal.label);
+  const [description, setDescription] = useState(proposal.description);
+  const ontology = useQuery({
+    queryKey: ["ontology", kbId],
+    queryFn: () => api.ontology(kbId),
+  });
+  // 加载失败只报一次：在 render body 里调 onError 会每次重渲染都弹 toast
+  // （比如 label 输入框每敲一个字）。onError 是父组件的内联函数、引用每渲染都变，
+  // 不能进依赖数组——只依赖 error 本身：同一个错误对象不会重复触发
+  const ontoError = ontology.error;
+  useEffect(() => {
+    if (ontoError) onError(ontoError);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ontoError]);
+  const typeOpts = useMemo(
+    () => parentOptions(ontology.data?.entity_types ?? [], undefined),
+    [ontology.data],
+  );
+  return (
+    <FormDialog
+      title={S.ontology.editProposal}
+      description={`${proposal.key} · ${S.ontology.approve}`}
+      closeLabel={S.ui.close}
+      saveLabel={S.ontology.approve}
+      cancelLabel={S.ontology.cancel}
+      busy={busy}
+      onSave={() => onAdopt(label.trim(), description.trim(), domains)}
+      onCancel={onClose}
+      canSave={!!label.trim() && domains.length > 0}
+    >
+      <Field label={S.ontology.label}>
+        <Input
+          autoFocus
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+          className="w-full"
+        />
+      </Field>
+      <Field label={S.ontology.attributeHost} hint={S.ontology.attributeHostHint}>
+        <MultiSearchSelect
+          values={domains}
+          options={typeOpts}
+          onToggle={(id: string) =>
+            setDomains((v: string[]) =>
+              v.includes(id) ? v.filter((x) => x !== id) : [...v, id],
+            )
+          }
+          placeholder={S.ontology.searchTypes}
+          emptyHint={S.ontology.anyType}
+        />
+      </Field>
+      <Field label={S.ontology.description}>
+        <Textarea
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          className="w-full"
+          rows={3}
+        />
+      </Field>
+    </FormDialog>
   );
 }
 
@@ -2349,6 +2813,13 @@ function ImportPanel({
   const [file, setFile] = useState<File | null>(null);
   const pick = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
+
+  const exportOntology = () => {
+    window.open(
+      `/api/v1/kbs/${kbId}/export?format=turtle&scope=ontology`,
+      "_blank",
+    );
+  };
 
   const preview = useMutation({
     mutationFn: (f: File) => api.previewOntologyImport(kbId, f),
@@ -2487,11 +2958,7 @@ function ImportPanel({
                 <PlanRow
                   label={S.ontology.importAttributes}
                   items={plan.attributes}
-                  note={
-                    plan.attributes.length > 0
-                      ? S.ontology.importAttributesLater
-                      : undefined
-                  }
+                  details={attributeDetails(plan.attributes)}
                 />
               </div>
 
@@ -2551,6 +3018,20 @@ function ImportPanel({
           )}
         </div>
       )}
+
+      {/* 本体导出：与导入同一份契约的两端。可见性与设置页的整库导出一致 */}
+      <div className="mt-4">
+        <SettingsCard
+          title={S.ontology.exportTitle}
+          hint={S.ontology.exportHint}
+          action={
+            <Button variant="secondary" size="sm" onClick={exportOntology}>
+              <Download size={14} />
+              {S.ontology.exportAction}
+            </Button>
+          }
+        />
+      </div>
 
       {/* 谁在什么时候拿哪个文件动过本体，以及那一次到底进来了什么 */}
       <ImportHistory kbId={kbId} />
@@ -2828,10 +3309,14 @@ function PlanRow({
   label,
   items,
   note,
+  details,
 }: {
   label: string;
   items: PlannedItem[];
   note?: string;
+  /** 每一条「不会按文件说的那样建」的说明。
+   *  **预览要把话说全**：只给一个数字（「跳过 3」），人不知道该改本体的哪里 */
+  details?: { key: string; reason: string }[];
 }) {
   if (items.length === 0) return null;
   const n = (d: PlannedItem["disposition"]) =>
@@ -2857,6 +3342,25 @@ function PlanRow({
         </span>
       </div>
       {note && <p className="mt-1 text-fine text-ink-2">{note}</p>}
+      {details && details.length > 0 && (
+        <Disclosure
+          className="mt-1"
+          summary={S.ontology.importAttrDiffers(details.length)}
+        >
+          <ul className="mt-1 space-y-1">
+            {details.map((d) => (
+              <li
+                key={d.key}
+                className="flex items-baseline gap-2 text-fine text-ink-2"
+              >
+                <span className="font-mono truncate">{d.key}</span>
+                <span>{d.reason}</span>
+              </li>
+            ))}
+          </ul>
+        </Disclosure>
+      )}
     </div>
   );
 }
+

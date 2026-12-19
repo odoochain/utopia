@@ -47,7 +47,9 @@ jobs:
   # migrations 再编一遍才真的跑。给这个 job 也起一个 Postgres，一次编译全部跑完，
   # migrations job 只留迁移本身的检查。连库测试由此进了 backend 汇总，才真正成为合并门槛
   test:
-    runs-on: ubuntu-latest
+    # 钉在 24.04：ubuntu-latest 换到 26.04 后 apt 里没有 postgresql-client-16，
+    # 装测试工具这一步直接失败，dev 与所有 PR 一起红（2026-10-29）
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -66,8 +68,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
-      - name: Install PDF text extraction tools
-        run: sudo apt-get update && sudo apt-get install -y poppler-utils poppler-data
+      - name: Install PDF and PostgreSQL test tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y poppler-utils poppler-data postgresql-client-16
+          echo '/usr/lib/postgresql/16/bin' >> "$GITHUB_PATH"
       # 库要先迁移好：store 的一百多个集成测试和 server 的多数 fixture 不自己跑迁移，
       # 对着空库并发起几百个测试会成片撞 relation "organizations" does not exist（#869）。
       # 不用 sqlx-cli——装它要一分多钟，而这个 job 在关键路径上；这个 example 复用
@@ -183,3 +187,71 @@ jobs:
         run: node --test ../scripts/bench/lib.test.mjs
       - name: Build (含类型检查)
         run: pnpm build
+
+  # Helm chart 由社区维护：lint 并渲染两种数据库模式、用 kubeconform 校验，并核对 appVersion 与 compose 的镜像默认标签
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: appVersion matches docker-compose.yml
+        run: ./scripts/check_chart_version.sh
+      - name: Helm lint
+        run: |
+          helm lint deploy/chart --set database.url=postgres://utopia@db:5432/utopia
+          helm lint deploy/chart --set database.mode=cloudnativepg
+      # helm lint 只把缺失的 required 值当提示，这里确认没配数据库时渲染真的失败
+      - name: Render without settings fails
+        run: |
+          if out=$(helm template utopia deploy/chart 2>&1); then
+            echo "::error::helm template succeeded without database settings"
+            exit 1
+          fi
+          grep -F "database.url or database.existingSecret is required" <<<"$out"
+      - name: Render with network policies but no database peer fails
+        run: |
+          if out=$(helm template utopia deploy/chart --set database.url=postgres://utopia@db:5432/utopia,networkPolicy.enabled=true 2>&1); then
+            echo "::error::helm template succeeded without networkPolicy.databaseTo"
+            exit 1
+          fi
+          grep -F "networkPolicy.databaseTo is required with database.mode=external" <<<"$out"
+      - name: Render with External Secrets but a missing setting fails
+        run: |
+          external=externalSecrets.enabled=true,externalSecrets.secretStoreRef.name=vault
+          while IFS='|' read -r settings message; do
+            if out=$(helm template utopia deploy/chart --set "$settings" 2>&1); then
+              echo "::error::helm template succeeded with $settings"
+              exit 1
+            fi
+            grep -F "$message" <<<"$out"
+          done <<EOF
+          database.existingSecret=utopia-db,externalSecrets.enabled=true,externalSecrets.databaseUrl.key=utopia/db|externalSecrets.secretStoreRef.name is required
+          database.existingSecret=utopia-db,$external|externalSecrets.databaseUrl.key is required with database.mode=external
+          database.url=postgres://utopia@db:5432/utopia,$external,externalSecrets.databaseUrl.key=utopia/db|database.existingSecret is required with externalSecrets.enabled
+          database.mode=cloudnativepg,database.cloudnativepg.existingSecret=utopia-db-role,$external|externalSecrets.appRolePassword.key is required with database.mode=cloudnativepg
+          database.mode=cloudnativepg,$external,externalSecrets.appRolePassword.key=utopia/role|database.cloudnativepg.existingSecret is required with externalSecrets.enabled
+          database.existingSecret=utopia-db,$external,externalSecrets.databaseUrl.key=utopia/db,externalSecrets.secretKey.key=utopia/key|keys.existingSecret is required with externalSecrets.secretKey or jwtSecret
+          EOF
+      - name: Install kubeconform
+        run: |
+          curl -sSfLo kubeconform.tar.gz https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  kubeconform.tar.gz" | sha256sum -c
+          sudo tar -xzf kubeconform.tar.gz -C /usr/local/bin kubeconform
+      # CloudNativePG、External Secrets、Prometheus operator 的资源用 datreeio/CRDs-catalog 固定提交里的 schema 校验
+      - name: Render and validate
+        run: |
+          set -o pipefail
+          crds='https://raw.githubusercontent.com/datreeio/CRDs-catalog/a156431e79b70bc42c4a280a90abc1d5f1045e69/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+          optional=nodeSelector.pool=apps,tolerations[0].key=dedicated,tolerations[0].operator=Exists,affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key=pool,affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=Exists,priorityClassName=high,podDisruptionBudget.enabled=true,alerts.enabled=true,alerts.labels.release=prometheus,externalSecrets.enabled=true,externalSecrets.secretStoreRef.name=vault
+          for settings in \
+            "database.url=postgres://utopia@db:5432/utopia" \
+            "database.existingSecret=utopia-db,keys.existingSecret=utopia-keys,ingress.enabled=true,ingress.tlsSecretName=utopia-tls" \
+            "database.mode=cloudnativepg" \
+            "database.mode=cloudnativepg,database.cloudnativepg.existingSecret=utopia-db-role" \
+            "database.url=postgres://utopia@db:5432/utopia,networkPolicy.enabled=true,networkPolicy.databaseTo[0].ipBlock.cidr=10.0.0.5/32" \
+            "database.mode=cloudnativepg,networkPolicy.enabled=true,networkPolicy.ingressFrom[0].namespaceSelector.matchLabels.name=ingress-nginx,networkPolicy.extraEgress[0].to[0].ipBlock.cidr=0.0.0.0/0,networkPolicy.extraEgress[0].ports[0].port=443" \
+            "database.existingSecret=utopia-db,keys.existingSecret=utopia-keys,externalSecrets.databaseUrl.key=utopia/db,externalSecrets.databaseUrl.property=url,externalSecrets.migrationUrl.key=utopia/migration,externalSecrets.jwtSecret.key=utopia/jwt,$optional" \
+            "database.mode=cloudnativepg,database.cloudnativepg.existingSecret=utopia-db-role,database.cloudnativepg.affinity.nodeSelector.pool=db,database.cloudnativepg.backup.objectStore.destinationPath=s3://bucket/utopia,database.cloudnativepg.backup.objectStore.s3Credentials.accessKeyId.name=utopia-backup,database.cloudnativepg.backup.objectStore.s3Credentials.accessKeyId.key=id,database.cloudnativepg.backup.objectStore.s3Credentials.secretAccessKey.name=utopia-backup,database.cloudnativepg.backup.objectStore.s3Credentials.secretAccessKey.key=secret,externalSecrets.appRolePassword.key=utopia/role,$optional"; do
+            helm template utopia deploy/chart --set "$settings" \
+              | kubeconform -strict -summary -schema-location default -schema-location "$crds"
+          done

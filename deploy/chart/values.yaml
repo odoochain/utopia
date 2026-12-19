@@ -1,0 +1,138 @@
+image:
+  repository: ghcr.io/deeplethe/utopia
+  # Empty: the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Original files and the full-text index. One disk, one writer, so the
+# Deployment runs one replica and recreates rather than rolls.
+data:
+  size: 20Gi
+  storageClass: ""
+
+database:
+  # external: your own Postgres 16+ with pgvector.
+  # cloudnativepg: a CloudNativePG Cluster made by this chart (needs the operator).
+  mode: external
+  # external mode. Either name a Secret with the keys database-url and
+  # migration-url (optional), or give the URLs here and the chart writes one.
+  existingSecret: ""
+  url: ""
+  migrationUrl: ""
+  # cloudnativepg mode. The standard images ship pgvector.
+  cloudnativepg:
+    image: ghcr.io/cloudnative-pg/postgresql:16.16-standard-bookworm
+    # A kubernetes.io/basic-auth Secret with username utopia_app and the
+    # password. Empty: the chart generates one, which needs `lookup` to keep
+    # it across upgrades (not under helm template, Argo CD or Flux).
+    existingSecret: ""
+    size: 20Gi
+    storageClass: ""
+    # Where the database pods run: the Cluster's `affinity` as written
+    # (nodeSelector, tolerations, nodeAffinity).
+    affinity: {}
+    # Base backups and WAL through the barman-cloud plugin. `objectStore` is
+    # the `configuration` of its ObjectStore as written (S3, GCS or Azure
+    # Blob, with the Secret holding the credentials); empty: no backups.
+    backup:
+      objectStore: {}
+      #  destinationPath: s3://my-bucket/utopia
+      #  s3Credentials:
+      #    accessKeyId: { name: utopia-backup, key: access-key-id }
+      #    secretAccessKey: { name: utopia-backup, key: secret-access-key }
+      retentionPolicy: 30d
+      # Six fields, seconds first: every night at 02:00.
+      schedule: "0 0 2 * * *"
+
+# Optional Secret with the keys secret-key and jwt-secret. Without it the app
+# keeps the key in the data volume and the JWT secret in the database.
+keys:
+  existingSecret: ""
+
+# Extra container environment, as Kubernetes EnvVar entries.
+extraEnv: []
+#  - name: UTOPIA_DB_MAX_CONNECTIONS
+#    value: "32"
+
+resources:
+  requests: { cpu: 250m, memory: 512Mi }
+  limits: { memory: 2Gi }
+
+# Where the server pod runs. Empty: the scheduler decides.
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+
+# With one replica the budget allows no voluntary eviction, so a node drain
+# waits until you delete the pod yourself.
+podDisruptionBudget:
+  enabled: false
+
+service:
+  port: 80
+
+# The controller must allow request bodies up to 100 MB (uploads).
+ingress:
+  enabled: false
+  className: ""
+  host: utopia.example.com
+  # Name of the TLS Secret; empty: no tls section.
+  tlsSecretName: ""
+  # Sets UTOPIA_COOKIE_SECURE. Empty: true when tlsSecretName is set.
+  cookieSecure: ""
+  annotations: {}
+
+# Needs a CNI that enforces NetworkPolicy. When on, the server pod only talks
+# to what is listed here.
+networkPolicy:
+  enabled: false
+  # Who may reach the HTTP port, as NetworkPolicyPeer entries. Empty: nobody.
+  ingressFrom: []
+  #  - namespaceSelector:
+  #      matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+  dnsTo:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: kube-system }
+      podSelector:
+        matchLabels: { k8s-app: kube-dns }
+  # external mode: where your Postgres is, as NetworkPolicyPeer entries.
+  databaseTo: []
+  #  - ipBlock: { cidr: 10.0.0.5/32 }
+  databasePort: 5432
+  # cloudnativepg mode: the namespace the operator runs in.
+  cloudnativepgOperatorNamespace: cnpg-system
+  # Everything else the server calls (model and embedding APIs, sources, an
+  # OTLP collector), as NetworkPolicyEgressRule entries.
+  extraEgress: []
+
+# Needs the External Secrets operator. Writes the Secrets named in
+# database.existingSecret (or database.cloudnativepg.existingSecret) and
+# keys.existingSecret from your secret store.
+externalSecrets:
+  enabled: false
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: ""
+  refreshInterval: 1h
+  # Where each value lives in the store, as ExternalSecret remoteRef entries.
+  # external mode: databaseUrl is required, migrationUrl is optional.
+  databaseUrl: {}
+  #  key: prod/utopia
+  #  property: database-url
+  migrationUrl: {}
+  # cloudnativepg mode: the password of utopia_app.
+  appRolePassword: {}
+  # Optional, with keys.existingSecret.
+  secretKey: {}
+  jwtSecret: {}
+
+# Needs the Prometheus operator. The pod and volume alerts read
+# kube-state-metrics and the kubelet; the job and model alerts read what the
+# server exports once OTEL_EXPORTER_OTLP_ENDPOINT is in extraEnv.
+alerts:
+  enabled: false
+  # Extra labels on the PrometheusRule, if your Prometheus selects rules by label.
+  labels: {}
+  # How long the oldest queued job may wait. Raise it for bulk imports.
+  oldestWaitSeconds: 3600

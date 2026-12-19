@@ -6,6 +6,10 @@ pub enum AppError {
     Unauthorized,
     #[error("You don't have permission to do that")]
     Forbidden,
+    /// 带 code 的 403：人改得了的那种「不行」（换一枚令牌），要让客户端分得出来，
+    /// 而不是和「你的角色不够」混成同一句
+    #[error("{message}")]
+    CodedForbidden { code: &'static str, message: String },
     #[error("{0}")]
     Conflict(String),
     /// Localizable conflict; legacy internal callers may still use Conflict.
@@ -32,6 +36,16 @@ pub enum AppError {
 }
 
 impl AppError {
+    /// Postgres 自己取消了这条语句（SQLSTATE 57014）：交互读那个池上设的 `statement_timeout` 到了；
+    /// 或者池子满了，等连接等到了 `acquire_timeout`
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            AppError::Db(sqlx::Error::Database(e)) => e.code().as_deref() == Some("57014"),
+            AppError::Db(sqlx::Error::PoolTimedOut) => true,
+            _ => false,
+        }
+    }
+
     pub fn invalid(code: &'static str, message: impl Into<String>) -> Self {
         AppError::Invalid {
             code,

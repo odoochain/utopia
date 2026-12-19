@@ -32,6 +32,8 @@ pub struct AssistantTurn {
     /// Preserve the provider value; absent is not an implicit `stop`.
     pub finish_reason: Option<String>,
     pub content: Option<String>,
+    /// Provider reasoning, kept apart from visible text and replayed for tool continuation.
+    pub reasoning_content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
 }
 
@@ -39,6 +41,9 @@ impl AssistantTurn {
     /// 还原为 OpenAI 协议的 assistant 消息（回灌对话历史用）。
     pub fn to_message(&self) -> serde_json::Value {
         let mut msg = json!({ "role": "assistant", "content": self.content });
+        if let Some(reasoning) = &self.reasoning_content {
+            msg["reasoning_content"] = json!(reasoning);
+        }
         if !self.tool_calls.is_empty() {
             msg["tool_calls"] = json!(self
                 .tool_calls
@@ -269,6 +274,31 @@ pub fn context_too_long(err: &anyhow::Error) -> Option<&ContextTooLong> {
     err.chain().find_map(|e| e.downcast_ref::<ContextTooLong>())
 }
 
+pub fn error_class(err: &anyhow::Error) -> &'static str {
+    if out_of_credit(err).is_some() {
+        return "out_of_credit";
+    }
+    if rate_limited(err).is_some() {
+        return "rate_limited";
+    }
+    if unavailable(err).is_some() {
+        return "unavailable";
+    }
+    if context_too_long(err).is_some() {
+        return "context_too_long";
+    }
+    if rejected(err).is_some() {
+        return "rejected";
+    }
+    if is_unreachable(err) {
+        return "unreachable";
+    }
+    if transient(err).is_some() {
+        return "transient";
+    }
+    "other"
+}
+
 /// `Retry-After` 的整数秒形态。
 ///
 /// 规范还允许 HTTP-date，这里**不解析**：为一个很少有人发的头引一个日期库不划算，
@@ -381,6 +411,9 @@ pub struct Reply {
     pub finish_reason: Option<String>,
     /// 端点报的用量（最后一帧）。不报就是 `None`——账上不编数字
     pub usage: Option<Usage>,
+    /// 回复在复读，是我们停了读（#1301），不是端点收的尾。与 `finish_reason` 分开记：
+    /// 记成 `length` 的话丢弃行会说「撞上了 token 上限」，看的人就去查那个上限了
+    pub repeating: bool,
 }
 
 /// 一次调用的 token 用量，端点自己报的
@@ -426,6 +459,64 @@ impl SseBuffer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallRecord {
+    pub model: String,
+    pub task: &'static str,
+    pub duration: Duration,
+    pub outcome: &'static str,
+    pub usage: Option<Usage>,
+}
+
+type CallHook = Box<dyn Fn(&CallRecord) + Send + Sync>;
+
+static CALL_HOOK: std::sync::OnceLock<CallHook> = std::sync::OnceLock::new();
+
+/// Returns false when a hook was already set.
+pub fn set_call_hook(hook: impl Fn(&CallRecord) + Send + Sync + 'static) -> bool {
+    CALL_HOOK.set(Box::new(hook)).is_ok()
+}
+
+fn report(
+    model: &str,
+    task: &'static str,
+    started: std::time::Instant,
+    outcome: &'static str,
+    usage: Option<Usage>,
+) {
+    if let Some(hook) = CALL_HOOK.get() {
+        hook(&CallRecord {
+            model: model.to_string(),
+            task,
+            duration: started.elapsed(),
+            outcome,
+            usage,
+        });
+    }
+}
+
+/// Reports `cancelled` when a tool stream is dropped before its final turn or an error.
+struct ToolStreamReport {
+    model: String,
+    started: std::time::Instant,
+    reported: bool,
+}
+
+impl ToolStreamReport {
+    fn finish(&mut self, outcome: &'static str, usage: Option<Usage>) {
+        self.reported = true;
+        report(&self.model, "tools", self.started, outcome, usage);
+    }
+}
+
+impl Drop for ToolStreamReport {
+    fn drop(&mut self) {
+        if !self.reported {
+            self.finish("cancelled", None);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
@@ -438,9 +529,15 @@ pub struct LlmClient {
     /// 上限后记在这里，同一个客户端（含它的克隆）此后都按它发，一个进程只吃一次拒绝
     /// （#891，#892 评审）。只降不升
     completion_ceiling: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// 端点拒绝过的参数记在客户端上，克隆也共用；下一块不再为同一种请求吃一次 400（#1376）。
+    use_max_completion_tokens: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    suppress_temperature: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 端点报过的上下文窗口（token），起初是 `u32::MAX`。同一个客户端（含它的克隆）此后
     /// 都按它算历史预算，只降不升；对话客户端按工作区留着，所以下一轮也记得（#964）
     context_window: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// 端点说过带工具的请求不收推理强度之后置位（#1353）：此后带工具的请求体都写
+    /// `reasoning_effort: "none"`，别的调用照旧按设置发。同一个客户端（含克隆）只吃一次拒绝
+    tools_without_effort: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// 建连多久算失败。
@@ -505,6 +602,28 @@ fn strip_reasoning(reply: &str) -> &str {
     }
 }
 
+/// 回复的尾巴是不是同一段在复读（#1301）。
+///
+/// 温度 0 的小模型会掉进复读：同一行陈述一遍遍写下去，直到撞上
+/// [`MAX_COMPLETION_TOKENS`]。本地 qwen3-8b 上约 3% 的抽取调用如此，每次占一个槽
+/// 一个多小时，吃掉六成的生成量。上限本身不能降（开推理的端点上它是思考预算），
+/// 所以看尾巴：同一段（至少 30 字节）一字不差连着出现五次，就不是在答题了——
+/// 真实的陈述行彼此不同。按字节比，多字节字符切在哪都不影响。
+///
+/// 只算**最短周期**也有 30 字节的尾巴：每条陈述以原文引文开头，一段 150 字节以上的
+/// 短周期串照样能拆成 30 字节以上的段——目录行 200 个点的引导线、一排二十个空
+/// `<td></td>`，不加这一条就可能被当成复读截断（看每 256 字节的检查落在哪），引文之后
+/// 的全丢了。真复读是整行在重复；短于 30 字节的行复读时这里不截（一夜 57 次截断里有
+/// 4 次是这种），宁可让它跑到上限，也不截断引文
+fn repeats_at_tail(text: &[u8]) -> bool {
+    const REPEATS: usize = 5;
+    (30..=600.min(text.len() / REPEATS)).any(|span| {
+        let tail = &text[text.len() - span * REPEATS..];
+        tail.chunks(span).all(|piece| piece == &tail[..span])
+            && !(1..30).any(|shift| tail[shift..] == tail[..tail.len() - shift])
+    })
+}
+
 impl LlmClient {
     pub fn new(base_url: &str, api_key: Option<&str>, model: &str) -> Self {
         Self::with_timeouts(base_url, api_key, model, CONNECT_TIMEOUT, READ_TIMEOUT)
@@ -550,9 +669,14 @@ impl LlmClient {
             model: model.to_string(),
             reasoning_effort: None,
             context_window: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+            tools_without_effort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             completion_ceiling: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
                 MAX_COMPLETION_TOKENS,
             )),
+            use_max_completion_tokens: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
+            suppress_temperature: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -595,27 +719,81 @@ impl LlmClient {
         messages: &[ChatMessage],
         temperature: Option<f32>,
     ) -> anyhow::Result<String> {
+        let (content, _) = self
+            .observed(
+                "chat",
+                self.chat_once(messages, temperature),
+                |(_, usage)| *usage,
+            )
+            .await?;
+        Ok(content)
+    }
+
+    /// One record per call, however many retries the call made inside.
+    async fn observed<T>(
+        &self,
+        task: &'static str,
+        call: impl std::future::Future<Output = anyhow::Result<T>>,
+        usage_of: impl FnOnce(&T) -> Option<Usage>,
+    ) -> anyhow::Result<T> {
+        let started = std::time::Instant::now();
+        let result = call.await;
+        report(
+            &self.model,
+            task,
+            started,
+            result
+                .as_ref()
+                .map_or_else(|err| error_class(err), |_| "ok"),
+            result.as_ref().ok().and_then(usage_of),
+        );
+        result
+    }
+
+    async fn chat_once(
+        &self,
+        messages: &[ChatMessage],
+        temperature: Option<f32>,
+    ) -> anyhow::Result<(String, Option<Usage>)> {
+        use std::sync::atomic::Ordering;
         let mut body =
             self.with_effort(json!({ "model": self.model, "messages": messages, "stream": false }));
-        if let Some(t) = temperature {
+        let mut dropped_temperature = self.suppress_temperature.load(Ordering::Relaxed);
+        if let Some(t) = temperature.filter(|_| !dropped_temperature) {
             body["temperature"] = json!(t);
         }
-        let resp = self
-            .request("/chat/completions")
-            .json(&body)
-            .send()
-            .await
-            .map_err(Unreachable)?;
-        let status = resp.status();
-        let retry_after = retry_after_of(resp.headers());
-        if !status.is_success() {
-            return Err(response_failure("LLM", status, retry_after, resp).await?);
-        }
+        let resp = loop {
+            let resp = self
+                .request("/chat/completions")
+                .json(&body)
+                .send()
+                .await
+                .map_err(Unreachable)?;
+            let status = resp.status();
+            let retry_after = retry_after_of(resp.headers());
+            if status.is_success() {
+                break resp;
+            }
+            let raw = resp.text().await.map_err(Unreachable)?;
+            let parsed = serde_json::from_str(&raw).unwrap_or_default();
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && !dropped_temperature
+                && temperature.is_some()
+                && says_temperature_unsupported(&parsed, &raw)
+            {
+                self.suppress_temperature.store(true, Ordering::Relaxed);
+                body.as_object_mut().unwrap().remove("temperature");
+                dropped_temperature = true;
+                continue;
+            }
+            return Err(failure("LLM", status, retry_after, &parsed, &raw));
+        };
         let body: serde_json::Value = resp.json().await.map_err(Unreachable)?;
         log_usage(&self.model, &call_label(messages), &body);
+        let usage = usage_in(&body);
         body["choices"][0]["message"]["content"]
             .as_str()
-            .map(|s| strip_reasoning(s).to_string())
+            .map(|s| (strip_reasoning(s).to_string(), usage))
             .ok_or_else(|| anyhow::anyhow!("Unexpected LLM response shape: {body}"))
     }
 
@@ -636,6 +814,20 @@ impl LlmClient {
         messages: &[ChatMessage],
         temperature: Option<f32>,
     ) -> anyhow::Result<Reply> {
+        self.observed(
+            "chat",
+            self.chat_streaming_once(messages, temperature),
+            |reply| reply.usage,
+        )
+        .await
+    }
+
+    async fn chat_streaming_once(
+        &self,
+        messages: &[ChatMessage],
+        temperature: Option<f32>,
+    ) -> anyhow::Result<Reply> {
+        use std::sync::atomic::Ordering;
         let body = json!({
             "model": self.model,
             "messages": messages,
@@ -643,11 +835,10 @@ impl LlmClient {
             // 用量随最后一帧回来：比较两次运行的第一件事是看 completion token，
             // 换成流式不能把这个数弄丢
             "stream_options": { "include_usage": true },
-            // 上限归我们，不归端点的默认值（[`MAX_COMPLETION_TOKENS`]）
-            "max_tokens": MAX_COMPLETION_TOKENS,
         });
         let mut body = self.with_effort(body);
-        if let Some(t) = temperature {
+        let mut dropped_temperature = self.suppress_temperature.load(Ordering::Relaxed);
+        if let Some(t) = temperature.filter(|_| !dropped_temperature) {
             body["temperature"] = json!(t);
         }
         // One retry per call, and only downwards: an endpoint that refuses our ceiling has
@@ -655,11 +846,18 @@ impl LlmClient {
         // to the endpoint default this field exists to displace (#760). The lowered
         // ceiling is kept on the client, so the next call starts from it instead of
         // paying the 400 again (extraction calls once per chunk).
-        use std::sync::atomic::Ordering;
         let mut ceiling = self.completion_ceiling.load(Ordering::Relaxed);
         let mut lowered = false;
+        // 每种调整每次调用只试一次：网关可能把我们已删掉的参数重新加回来（#1232）。
+        let mut renamed = self.use_max_completion_tokens.load(Ordering::Relaxed);
         let resp = loop {
-            body["max_tokens"] = json!(ceiling);
+            let limit_key = if renamed {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            // 上限归我们，不归端点的默认值（[`MAX_COMPLETION_TOKENS`]）；改字段名也不能丢掉它。
+            body[limit_key] = json!(ceiling);
             let resp = self
                 .request("/chat/completions")
                 .json(&body)
@@ -672,7 +870,28 @@ impl LlmClient {
                 break resp;
             }
             let raw = resp.text().await.map_err(Unreachable)?;
-            let parsed = serde_json::from_str(&raw).unwrap_or_default();
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && !renamed
+                && parsed["error"]["param"] == "max_tokens"
+                && parsed["error"]["code"] == "unsupported_parameter"
+            {
+                self.use_max_completion_tokens
+                    .store(true, Ordering::Relaxed);
+                body.as_object_mut().unwrap().remove("max_tokens");
+                renamed = true;
+                continue;
+            }
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && !dropped_temperature
+                && temperature.is_some()
+                && says_temperature_unsupported(&parsed, &raw)
+            {
+                self.suppress_temperature.store(true, Ordering::Relaxed);
+                body.as_object_mut().unwrap().remove("temperature");
+                dropped_temperature = true;
+                continue;
+            }
             if status == reqwest::StatusCode::BAD_REQUEST
                 && !lowered
                 && !says_context_too_long(&parsed, &err_detail(&parsed, &raw))
@@ -693,20 +912,42 @@ impl LlmClient {
         let (mut saw_frame, mut ended) = (false, false);
         let mut finish_reason: Option<String> = None;
         let mut usage: Option<Usage> = None;
-        while let Some(part) = bytes.next().await {
+        let (mut checked, mut repeating) = (0, false);
+        'read: while let Some(part) = bytes.next().await {
             let part = part.map_err(Unreachable)?;
             // 网络片段可能断在 UTF-8 字符中间，等完整 SSE 帧到齐再解码。
             buf.push(&part);
             // SSE 帧以空行分隔；最后一个不完整的帧留在 buf 里等下一片
             while let Some(frame) = buf.next_frame() {
-                self.take_frame(
+                if self.take_frame(
                     &frame,
                     &mut answer,
                     &mut saw_frame,
                     &mut ended,
                     &mut finish_reason,
                     &mut usage,
-                );
+                ) {
+                    buf.bytes.clear();
+                    break 'read;
+                }
+                // 复读了就不再读，回复记成 `repeating`：抽取当它是半截的，前面完整的陈述照收，
+                // 不再等它写到 65,536 个 token。丢掉响应流，连接一关，端点那边也就停了。按帧看
+                // 而不是按网络片段看：一个片段可能装着整段复读。每多 256 字节看一次
+                if !ended && answer.len() >= checked + 256 {
+                    checked = answer.len();
+                    if repeats_at_tail(answer.as_bytes()) {
+                        tracing::warn!(
+                            model = %self.model,
+                            call = %call_label(messages),
+                            chars = answer.len(),
+                            "回复在复读，按截断收下"
+                        );
+                        repeating = true;
+                        ended = true;
+                        buf = SseBuffer::default();
+                        break 'read;
+                    }
+                }
             }
         }
         // **收尾那一帧也算**：末尾不跟空行的实现有的是，丢掉它就是丢掉答案的尾巴
@@ -744,10 +985,11 @@ impl LlmClient {
             text: strip_reasoning(&answer).to_string(),
             finish_reason,
             usage,
+            repeating,
         })
     }
 
-    /// 一个 SSE 帧：取内容增量、认终止信号、顺手记用量。推理的增量读都不读。
+    /// finish_reason 后还可能有用量帧，只有 [DONE] 才立即停读。
     fn take_frame(
         &self,
         frame: &str,
@@ -756,14 +998,14 @@ impl LlmClient {
         ended: &mut bool,
         finish_reason: &mut Option<String>,
         usage: &mut Option<Usage>,
-    ) {
+    ) -> bool {
         for line in frame.lines() {
             let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
             };
             if data == "[DONE]" {
                 *ended = true;
-                continue;
+                return true;
             }
             let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
                 continue;
@@ -792,6 +1034,7 @@ impl LlmClient {
                 });
             }
         }
+        false
     }
 
     /// 工具对话（非流式）：messages 为 OpenAI 协议原始 JSON
@@ -825,8 +1068,66 @@ impl LlmClient {
             if let Some(choice) = tool_choice {
                 body["tool_choice"] = choice.clone();
             }
+            if self
+                .tools_without_effort
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                body["reasoning_effort"] = json!("none");
+            }
         }
         body
+    }
+
+    /// 发一个带工具的请求。推理部署上，端点可能整个拒收带工具又带推理强度的请求体
+    /// （Azure：`Function tools with reasoning_effort are not supported`），而部署本身的默认
+    /// 强度就算数，不发这个字段也一样被拒——于是对话退回一步检索，治理的第二眼跑不了（#1353）。
+    /// 吃到这句 400 就记在客户端上，改发 `none` 重试一次；只动带工具的请求，抽取与对齐照旧
+    async fn post_tools(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&serde_json::Value>,
+        tool_choice: Option<&serde_json::Value>,
+        stream: bool,
+    ) -> anyhow::Result<reqwest::Response> {
+        use std::sync::atomic::Ordering;
+        let mut retried = false;
+        loop {
+            let learned = self.tools_without_effort.load(Ordering::Relaxed);
+            let resp = self
+                .request("/chat/completions")
+                .json(&self.tools_body(messages, tools, tool_choice, stream))
+                .send()
+                .await
+                .map_err(Unreachable)?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(resp);
+            }
+            let retry_after = retry_after_of(resp.headers());
+            let raw = resp.text().await.map_err(Unreachable)?;
+            let parsed = serde_json::from_str(&raw).unwrap_or_default();
+            if status == reqwest::StatusCode::BAD_REQUEST
+                && tools.is_some()
+                && !learned
+                && says_tools_refuse_effort(&err_detail(&parsed, &raw))
+            {
+                tracing::info!(model = %self.model, "端点不收带工具的推理强度，带工具的请求改发 none 并记住");
+                self.tools_without_effort.store(true, Ordering::Relaxed);
+                retried = true;
+                continue;
+            }
+            // 改发 none 也被拒，且错误还是在说推理强度：这个端点连 none 都不收，记住它只会让以后每一问都带着一个错的值。
+            // 别的 400（上下文超长、工具定义不对）跟 none 无关，记住的值留着
+            if retried
+                && status == reqwest::StatusCode::BAD_REQUEST
+                && err_detail(&parsed, &raw)
+                    .to_lowercase()
+                    .contains("reasoning_effort")
+            {
+                self.tools_without_effort.store(false, Ordering::Relaxed);
+            }
+            return Err(failure("LLM", status, retry_after, &parsed, &raw));
+        }
     }
 
     /// Exact serialized streaming request size, including model and protocol fields.
@@ -844,17 +1145,23 @@ impl LlmClient {
         tools: Option<&serde_json::Value>,
         tool_choice: Option<&serde_json::Value>,
     ) -> anyhow::Result<AssistantTurn> {
-        let resp = self
-            .request("/chat/completions")
-            .json(&self.tools_body(messages, tools, tool_choice, false))
-            .send()
-            .await
-            .map_err(Unreachable)?;
-        let status = resp.status();
-        let retry_after = retry_after_of(resp.headers());
-        if !status.is_success() {
-            return Err(response_failure("LLM", status, retry_after, resp).await?);
-        }
+        let (turn, _) = self
+            .observed(
+                "tools",
+                self.chat_tools_once(messages, tools, tool_choice),
+                |(_, usage)| *usage,
+            )
+            .await?;
+        Ok(turn)
+    }
+
+    async fn chat_tools_once(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&serde_json::Value>,
+        tool_choice: Option<&serde_json::Value>,
+    ) -> anyhow::Result<(AssistantTurn, Option<Usage>)> {
+        let resp = self.post_tools(messages, tools, tool_choice, false).await?;
         let body: serde_json::Value = resp.json().await.map_err(Unreachable)?;
         let msg = &body["choices"][0]["message"];
         if msg.is_null() {
@@ -883,13 +1190,15 @@ impl LlmClient {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(AssistantTurn {
+        let turn = AssistantTurn {
             content,
+            reasoning_content: msg["reasoning_content"].as_str().map(String::from),
             tool_calls,
             finish_reason: body["choices"][0]["finish_reason"]
                 .as_str()
                 .map(String::from),
-        })
+        };
+        Ok((turn, usage_in(&body)))
     }
 
     /// 工具对话（流式）：正文增量即时产出，工具调用按 OpenAI 协议的
@@ -910,22 +1219,24 @@ impl LlmClient {
         tools: Option<&serde_json::Value>,
         tool_choice: Option<&serde_json::Value>,
     ) -> anyhow::Result<impl Stream<Item = anyhow::Result<ToolStreamItem>> + Send + use<>> {
-        let resp = self
-            .request("/chat/completions")
-            .json(&self.tools_body(messages, tools, tool_choice, true))
-            .send()
-            .await
-            .map_err(Unreachable)?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let retry_after = retry_after_of(resp.headers());
-            return Err(response_failure("LLM", status, retry_after, resp).await?);
-        }
+        let started = std::time::Instant::now();
+        let resp = match self.post_tools(messages, tools, tool_choice, true).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                report(&self.model, "tools", started, error_class(&err), None);
+                return Err(err);
+            }
+        };
 
+        let model = self.model.clone();
         let mut bytes = resp.bytes_stream();
+        let final_usage = std::sync::Arc::new(std::sync::Mutex::new(None::<Usage>));
+        let body_usage = final_usage.clone();
         let stream = async_stream::try_stream! {
+            let mut usage: Option<Usage> = None;
             let mut buf = SseBuffer::default();
             let mut content = String::new();
+            let mut reasoning_content: Option<String> = None;
             let mut calls: Vec<ToolCall> = Vec::new();
             let mut finish_reason = None;
             let mut done = false;
@@ -945,11 +1256,15 @@ impl LlmClient {
                         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
                             continue;
                         };
+                        usage = usage_in(&v).or(usage);
                         if let Some(reason) = v["choices"][0]["finish_reason"].as_str() {
                             finish_reason = Some(reason.to_string());
                             done = true;
                         }
                         let delta = &v["choices"][0]["delta"];
+                        if let Some(text) = delta["reasoning_content"].as_str() {
+                            reasoning_content.get_or_insert_default().push_str(text);
+                        }
                         if let Some(text) = delta["content"].as_str() {
                             if !text.is_empty() {
                                 content.push_str(text);
@@ -992,9 +1307,22 @@ impl LlmClient {
             }
             calls.retain(|c| !c.name.is_empty());
             let content = if content.is_empty() { None } else { Some(content) };
-            yield ToolStreamItem::Turn(AssistantTurn { content, tool_calls: calls, finish_reason });
+            *body_usage.lock().unwrap() = usage;
+            yield ToolStreamItem::Turn(AssistantTurn { content, reasoning_content, tool_calls: calls, finish_reason });
         };
-        Ok(stream)
+        let mut tool_stream_report = ToolStreamReport {
+            model,
+            started,
+            reported: false,
+        };
+        Ok(stream.inspect(move |item| {
+            let (outcome, usage) = match item {
+                Ok(ToolStreamItem::Delta(_)) => return,
+                Ok(ToolStreamItem::Turn(_)) => ("ok", final_usage.lock().unwrap().take()),
+                Err(error) => (error_class(error), None),
+            };
+            tool_stream_report.finish(outcome, usage);
+        }))
     }
 
     /// 流式对话：产出增量文本片段。
@@ -1069,6 +1397,13 @@ impl LlmClient {
 
     /// 批量 embedding。
     pub async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        let (vectors, _) = self
+            .observed("embed", self.embed_once(texts), |(_, usage)| *usage)
+            .await?;
+        Ok(vectors)
+    }
+
+    async fn embed_once(&self, texts: &[String]) -> anyhow::Result<(Vec<Vec<f32>>, Option<Usage>)> {
         let resp = self
             .request("/embeddings")
             .json(&json!({ "model": self.model, "input": texts }))
@@ -1095,7 +1430,7 @@ impl LlmClient {
                 .collect();
             out.push(v);
         }
-        Ok(out)
+        Ok((out, usage_in(&body)))
     }
 }
 
@@ -1171,6 +1506,16 @@ fn call_label(messages: &[ChatMessage]) -> String {
         .collect()
 }
 
+fn usage_in(body: &serde_json::Value) -> Option<Usage> {
+    let prompt_tokens = body["usage"]["prompt_tokens"].as_u64()?;
+    Some(Usage {
+        prompt_tokens,
+        completion_tokens: body["usage"]["completion_tokens"]
+            .as_u64()
+            .unwrap_or_default(),
+    })
+}
+
 fn log_usage(model: &str, call: &str, body: &serde_json::Value) {
     let u = &body["usage"];
     if u.is_null() {
@@ -1211,6 +1556,31 @@ fn err_detail(body: &serde_json::Value, raw: &str) -> String {
             (!raw.is_empty()).then(|| raw.chars().take(MAX_ERROR_DETAIL_CHARS).collect())
         })
         .unwrap_or_else(|| "unknown error".to_string())
+}
+
+/// 先认参数名和错误码；Azure 可能只给一段消息。笼统的温度无效不足以丢掉调用方的设置。
+fn says_temperature_unsupported(body: &serde_json::Value, raw: &str) -> bool {
+    if let Some(parameter) = body["error"]["param"].as_str() {
+        if parameter != "temperature" {
+            return false;
+        }
+        if matches!(
+            body["error"]["code"].as_str(),
+            Some("unsupported_parameter" | "unsupported_value")
+        ) {
+            return true;
+        }
+    }
+    let detail = err_detail(body, raw).to_lowercase();
+    detail.contains("temperature")
+        && (detail.contains("not support") || detail.contains("unsupported"))
+}
+
+/// 端点说不说「带工具的请求不收推理强度」。只有措辞可认：Azure 给的 code 是笼统的
+/// `invalid_request_error`。两样都得提到——只说工具或只说推理强度的 400 是别的毛病
+fn says_tools_refuse_effort(detail: &str) -> bool {
+    let d = detail.to_lowercase();
+    d.contains("reasoning_effort") && (d.contains("tool") || d.contains("function"))
 }
 
 /// 响应体说不说这是余额问题。
@@ -1340,8 +1710,10 @@ fn stated_context_window(detail: &str) -> Option<u32> {
 ///
 /// The wording differs per vendor, so the rule is about shape, not phrase: a
 /// candidate is a number the message itself calls tokens (`16384 completion
-/// tokens`, `32768 tokens`), written with or without thousands separators. Numbers
-/// the message does not call tokens are not limits: the `2024` in
+/// tokens`, `32768 tokens`), written with or without thousands separators, or the
+/// upper bound of the range DashScope and DeepSeek state instead (`Range of max_tokens
+/// should be [1, 32768]`, `the valid range of max_tokens is [1, 8192]`). Other
+/// numbers are not limits: the `2024` in
 /// `gpt-4o-mini-2024-07-18`, a status code, a request id. Of the candidates,
 /// those at or above what we sent are the echo of our own request ("whereas you
 /// provided 65536"); the largest of the rest is taken, and nothing below 1,024 is,
@@ -1366,7 +1738,11 @@ fn stated_completion_ceiling(detail: &str, sent: u32) -> Option<u32> {
         .collect();
     let mut best = None;
     for (i, word) in words.iter().enumerate() {
-        let Some(n) = number_with_separators(word) else {
+        let range_top = word
+            .trim_end_matches(['.', ',', ';', ':'])
+            .strip_suffix(']')
+            .filter(|_| i > 0 && words[i - 1].starts_with('['));
+        let Some(n) = number_with_separators(range_top.unwrap_or(word)) else {
             continue;
         };
         // 数字之后可以隔一个修饰词（completion / output / new）再到 tokens
@@ -1376,7 +1752,7 @@ fn stated_completion_ceiling(detail: &str, sent: u32) -> Option<u32> {
                 || w.trim_matches(|c: char| !c.is_ascii_alphabetic())
                     .eq_ignore_ascii_case("token")
         });
-        if says_tokens && n >= 1024 && n < sent {
+        if (says_tokens || range_top.is_some()) && n >= 1024 && n < sent {
             best = Some(best.map_or(n, |b: u32| b.max(n)));
         }
     }
@@ -1510,6 +1886,182 @@ mod tests {
             assert!(context_too_long(&err).is_none());
             assert!(rejected(&err).is_some());
         }
+    }
+
+    #[test]
+    fn a_400_about_tools_and_reasoning_effort_is_recognised_and_others_are_not() {
+        assert!(super::says_tools_refuse_effort(
+            "Function tools with reasoning_effort are not supported for gpt-x in /v1/chat/completions. Please use /v1/responses instead."
+        ));
+        assert!(!super::says_tools_refuse_effort(
+            "Unsupported value: 'reasoning_effort' does not support 'minimal'"
+        ));
+        assert!(!super::says_tools_refuse_effort(
+            "Invalid 'tools[0].function.name'"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_tool_request_refused_for_its_reasoning_effort_retries_with_none_and_remembers() {
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let ok = serde_json::json!({ "choices": [{ "message": { "role": "assistant", "content": "pong" }, "finish_reason": "stop" }] });
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({ "reasoning_effort": "none" }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok.clone()))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::body_string_contains("\"tools\""))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({ "error": {
+                "message": "Function tools with reasoning_effort are not supported for gpt-x in /v1/chat/completions.",
+                "type": "invalid_request_error" } })))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok))
+            .with_priority(3)
+            .mount(&server)
+            .await;
+        let client =
+            LlmClient::new(&server.uri(), None, "m").with_reasoning_effort(Some("low".into()));
+        let tool = serde_json::json!([{ "type": "function", "function": { "name": "ping", "parameters": { "type": "object", "properties": {} } } }]);
+        let ask = [serde_json::json!({ "role": "user", "content": "ping" })];
+        assert_eq!(
+            client
+                .chat_tools(&ask, &tool)
+                .await
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("pong")
+        );
+        assert_eq!(
+            client
+                .clone()
+                .chat_tools(&ask, &tool)
+                .await
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("pong")
+        );
+        let plain = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        client.chat(&plain).await.unwrap();
+        let sent: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        let efforts: Vec<_> = sent
+            .iter()
+            .map(|b| (b.get("tools").is_some(), b["reasoning_effort"].clone()))
+            .collect();
+        assert_eq!(
+            efforts,
+            [
+                (true, serde_json::json!("low")),  // refused once
+                (true, serde_json::json!("none")), // retried
+                (true, serde_json::json!("none")), // remembered, also by a clone
+                (false, serde_json::json!("low")), // a call without tools keeps the setting
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deployment_that_refuses_none_too_is_not_sent_none_again() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({ "error": {
+                "message": "Function tools with reasoning_effort are not supported for gpt-x." } })))
+            .mount(&server)
+            .await;
+        let client =
+            LlmClient::new(&server.uri(), None, "m").with_reasoning_effort(Some("low".into()));
+        let tool = serde_json::json!([{ "type": "function", "function": { "name": "ping" } }]);
+        let ask = [serde_json::json!({ "role": "user", "content": "x" })];
+        assert!(client.chat_tools(&ask, &tool).await.is_err());
+        let sent: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(
+            sent.iter()
+                .map(|b| b["reasoning_effort"].clone())
+                .collect::<Vec<_>>(),
+            ["low", "none"]
+        );
+        assert_eq!(
+            client.tools_body(&ask, Some(&tool), None, false)["reasoning_effort"],
+            "low",
+            "the flag is cleared"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_400_on_the_retry_keeps_none() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({ "error": {
+                "message": "Function tools with reasoning_effort are not supported for gpt-x." } })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(serde_json::json!({ "error": {
+                "message": "This model's maximum context length is 8192 tokens." } })),
+            )
+            .mount(&server)
+            .await;
+        let client =
+            LlmClient::new(&server.uri(), None, "m").with_reasoning_effort(Some("low".into()));
+        let tool = serde_json::json!([{ "type": "function", "function": { "name": "ping" } }]);
+        let ask = [serde_json::json!({ "role": "user", "content": "x" })];
+        assert!(client.chat_tools(&ask, &tool).await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(
+            client.tools_body(&ask, Some(&tool), None, false)["reasoning_effort"],
+            "none",
+            "the flag is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_400_on_a_tool_request_is_not_retried() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({ "error": { "message": "Invalid 'tools[0].function.name'" } }),
+            ))
+            .mount(&server)
+            .await;
+        let client = LlmClient::new(&server.uri(), None, "m");
+        let tool = serde_json::json!([{ "type": "function", "function": { "name": "bad name" } }]);
+        assert!(client
+            .chat_tools(
+                &[serde_json::json!({ "role": "user", "content": "x" })],
+                &tool
+            )
+            .await
+            .is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]
@@ -1914,6 +2466,46 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn collected_reply_returns_at_done_before_the_http_body_ends() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":5}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = wait.await;
+        });
+
+        let client = client_at(addr);
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), client.chat_at_streaming(&[], None)).await;
+        let _ = release.send(());
+        server.await.unwrap();
+        let reply = result
+            .expect("DONE must end the reply before HTTP EOF")
+            .unwrap();
+        assert_eq!(reply.text, "hello");
+        assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            reply.usage,
+            Some(Usage {
+                prompt_tokens: 11,
+                completion_tokens: 5
+            })
+        );
+    }
+
     async fn an_http_error(body: &str) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         an_http_response("502 Bad Gateway", "text/plain", body).await
     }
@@ -1986,6 +2578,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn content_frame(text: &str) -> String {
+        format!(
+            "data: {}\n\n",
+            json!({"choices": [{"delta": {"content": text}}]})
+        )
+    }
+
+    async fn streamed_reply(sse: &str) -> Reply {
+        let (addr, server) = an_http_response("200 OK", "text/event-stream", sse).await;
+        let user = ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        };
+        let reply = client_at(addr)
+            .chat_at_streaming(&[user], Some(0.0))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        reply
+    }
+
+    /// 复读的回复按截断收下（#1301）：这条流没有收尾，没有护栏就是「流断在半路」
+    #[tokio::test]
+    async fn a_reply_that_keeps_repeating_comes_back_cut() {
+        let row = r#"[null,"a","is on","b",null,{},null,null],"#;
+        let sse =
+            content_frame(r#"{"e":[["a","thing",true]],"s":["#) + &content_frame(row).repeat(200);
+        let reply = streamed_reply(&sse).await;
+        assert!(reply.repeating);
+        assert!(!reply.hit_token_ceiling(), "the endpoint never said length");
+        assert!(
+            reply.text.len() < row.len() * 20,
+            "read {} bytes past the loop",
+            reply.text.len()
+        );
+    }
+
+    /// 引文里一条 200 个点的目录引导线不是复读：周期是一个点，不是一整行
+    #[tokio::test]
+    async fn a_quoted_dot_leader_comes_back_whole() {
+        let sse = content_frame(r#"{"e":[["Introduction","section",true]],"s":[["Introduction "#)
+            + &content_frame(&".".repeat(200))
+            + &content_frame(r#" 3","Introduction","is on page",null,"3",{},null,null]],"n":[]}"#)
+            + "data: [DONE]\n\n";
+        let reply = streamed_reply(&sse).await;
+        assert!(!reply.repeating);
+        assert!(reply.text.ends_with(r#""n":[]}"#), "{}", reply.text);
     }
 
     #[tokio::test]
@@ -2061,6 +2702,66 @@ mod tests {
             };
             assert_eq!(turn.finish_reason.as_deref(), reason);
         }
+    }
+
+    #[tokio::test]
+    async fn tool_turns_preserve_reasoning_for_continuation_without_showing_it() {
+        for reasoning in [Some("先查找🦀"), Some(""), None] {
+            let body = json!({"choices":[{"message":{
+                "content":"Searching now",
+                "reasoning_content":reasoning,
+                "tool_calls":[{"id":"call_1","type":"function","function":{"name":"search","arguments":"{}"}}]
+            },"finish_reason":"tool_calls"}]}).to_string();
+            let (addr, server) = an_http_response("200 OK", "application/json", &body).await;
+            let turn = client_at(addr)
+                .chat_tools_with(&[], None, None)
+                .await
+                .unwrap();
+            server.await.unwrap();
+            let message = turn.to_message();
+            assert_eq!(turn.content.as_deref(), Some("Searching now"));
+            assert_eq!(message["content"], "Searching now");
+            assert_eq!(
+                message.get("reasoning_content"),
+                reasoning.map(|s| json!(s)).as_ref()
+            );
+            assert_eq!(message["tool_calls"][0]["id"], "call_1");
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_tool_turns_join_reasoning_across_frames_and_utf8_chunks() {
+        use futures_util::TryStreamExt;
+        let frames = [
+            json!({"choices":[{"delta":{"reasoning_content":"先查找"}}]}),
+            json!({"choices":[{"delta":{"reasoning_content":"🦀"}}]}),
+            json!({"choices":[{"delta":{
+                "content":"Searching now",
+                "tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"search","arguments":"{}"}}]
+            },"finish_reason":"tool_calls"}]}),
+        ];
+        let sse = frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .collect::<String>()
+            + "data: [DONE]\n\n";
+        let (addr, server) = bytewise_sse(&sse).await;
+        let items: Vec<ToolStreamItem> = client_at(addr)
+            .chat_tools_stream_with(&[], None, None)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let [ToolStreamItem::Delta(delta), ToolStreamItem::Turn(turn)] = items.as_slice() else {
+            panic!("expected only the visible content delta and completed turn: {items:?}");
+        };
+        assert_eq!(delta, "Searching now");
+        assert_eq!(turn.content.as_deref(), Some("Searching now"));
+        let message = turn.to_message();
+        assert_eq!(message["reasoning_content"], "先查找🦀");
+        assert_eq!(message["tool_calls"][0]["id"], "call_1");
     }
 
     #[tokio::test]
@@ -2284,8 +2985,164 @@ data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"
         assert_eq!(sent_max_tokens(&sent[3]), json!(16_384), "so does a clone");
     }
 
-    /// Only a number the message calls tokens is a ceiling; the rest of the digits in a
-    /// refusal are a model name, a status code, or our own request echoed back.
+    fn complete_chat_response(streaming: bool) -> wiremock::ResponseTemplate {
+        let response = wiremock::ResponseTemplate::new(200);
+        if streaming {
+            response.set_body_raw(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                "text/event-stream",
+            )
+        } else {
+            response.set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+        }
+    }
+
+    async fn ask_at_zero(client: &LlmClient, streaming: bool) -> anyhow::Result<String> {
+        let messages = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        if streaming {
+            Ok(client.chat_at_streaming(&messages, Some(0.0)).await?.text)
+        } else {
+            client.chat_at(&messages, Some(0.0)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_parameters_and_a_lower_ceiling_are_learned_and_shared_with_clones() {
+        use wiremock::{matchers::method, Mock, MockServer, Request, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                if body.get("max_tokens").is_some() {
+                    ResponseTemplate::new(400).set_body_json(json!({"error": {
+                        "param": "max_tokens", "code": "unsupported_parameter",
+                        "message": "Use max_completion_tokens instead."
+                    }}))
+                } else if body["max_completion_tokens"] != 16_384 {
+                    ResponseTemplate::new(400).set_body_json(json!({"error": {
+                        "message": "max_completion_tokens must be at most 16384 tokens"
+                    }}))
+                } else if body.get("temperature").is_some() {
+                    ResponseTemplate::new(400).set_body_json(json!({"error": {
+                        "param": "temperature", "code": "unsupported_value",
+                        "message": "Use the default sampling settings."
+                    }}))
+                } else {
+                    complete_chat_response(true)
+                }
+            })
+            .expect(6)
+            .mount(&server)
+            .await;
+        let client = LlmClient::new(&server.uri(), None, "m");
+        let cloned = client.clone();
+        for caller in [&client, &client, &cloned] {
+            assert_eq!(ask_at_zero(caller, true).await.unwrap(), "ok");
+        }
+        let sent: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(sent[0]["max_tokens"], MAX_COMPLETION_TOKENS);
+        assert_eq!(sent[1]["max_completion_tokens"], MAX_COMPLETION_TOKENS);
+        for body in &sent[1..] {
+            assert!(body.get("max_tokens").is_none());
+        }
+        for body in &sent[2..] {
+            assert_eq!(body["max_completion_tokens"], 16_384);
+        }
+        assert_eq!(
+            sent.iter()
+                .map(|b| b.get("temperature").is_some())
+                .collect::<Vec<_>>(),
+            [true, true, true, false, false, false]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_temperature_is_learned_across_streaming_calls_and_clones() {
+        use wiremock::{matchers::method, Mock, MockServer, Request, ResponseTemplate};
+        for refusal in [
+            json!({"error": {"param": "temperature", "code": "unsupported_value",
+                "message": "Only the default sampling settings are supported."}}),
+            json!({"error": {"param": "temperature", "code": "unsupported_parameter",
+                "message": "Use the default sampling settings."}}),
+            json!({"message": "Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported."}),
+        ] {
+            for streaming in [false, true] {
+                let server = MockServer::start().await;
+                let refusal = refusal.clone();
+                Mock::given(method("POST"))
+                    .respond_with(move |request: &Request| {
+                        let body: serde_json::Value = request.body_json().unwrap();
+                        if body.get("temperature").is_some() {
+                            ResponseTemplate::new(400).set_body_json(&refusal)
+                        } else {
+                            complete_chat_response(body["stream"] == true)
+                        }
+                    })
+                    .expect(4)
+                    .mount(&server)
+                    .await;
+                let client = LlmClient::new(&server.uri(), None, "m");
+                let cloned = client.clone();
+                assert_eq!(ask_at_zero(&client, streaming).await.unwrap(), "ok");
+                assert_eq!(ask_at_zero(&cloned, !streaming).await.unwrap(), "ok");
+                assert_eq!(ask_at_zero(&client, streaming).await.unwrap(), "ok");
+                let temperatures: Vec<bool> = server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|r| {
+                        r.body_json::<serde_json::Value>()
+                            .unwrap()
+                            .get("temperature")
+                            .is_some()
+                    })
+                    .collect();
+                assert_eq!(temperatures, [true, false, false, false]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn each_compatibility_adjustment_is_tried_only_once_per_call() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        for (streaming, parameter) in [
+            (true, "max_tokens"),
+            (true, "temperature"),
+            (false, "temperature"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": {
+                    "param": parameter, "code": "unsupported_parameter",
+                    "message": "Repeated refusal"
+                }})))
+                // 第三次会拿到 404，让没有次数上限的重试立即暴露。
+                .up_to_n_times(2)
+                .expect(2)
+                .mount(&server)
+                .await;
+            let client = LlmClient::new(&server.uri(), None, "m");
+            let err = ask_at_zero(&client, streaming).await.unwrap_err();
+            let refusal = rejected(&err).unwrap();
+            assert_eq!(refusal.status, 400);
+            assert_eq!(refusal.detail, "Repeated refusal");
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        }
+    }
+
+    /// Outside a stated range, only a number the message calls tokens is a ceiling; the
+    /// rest of the digits in a refusal are a model name, a status code, or our own
+    /// request echoed back.
     #[test]
     fn a_stated_ceiling_is_a_number_the_message_calls_tokens() {
         let sent = MAX_COMPLETION_TOKENS;
@@ -2333,6 +3190,15 @@ data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"
             stated_completion_ceiling("Invalid value for 'temperature': must be <= 2 tokens", sent),
             None,
             "a message that is not about max_tokens is left alone"
+        );
+    }
+
+    #[test]
+    fn a_stated_ceiling_can_be_the_top_of_a_range() {
+        let sent = MAX_COMPLETION_TOKENS;
+        assert_eq!(
+            stated_completion_ceiling("<400> InternalError.Algo.InvalidParameter: Range of max_tokens should be [1, 32768]", sent),
+            Some(32_768)
         );
     }
 
@@ -3100,5 +3966,123 @@ data: [DONE]
         };
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].arguments, "{\"name\":\"Acme\"}");
+    }
+
+    static CALLS: std::sync::Mutex<Vec<CallRecord>> = std::sync::Mutex::new(Vec::new());
+
+    fn client_reporting_as(addr: std::net::SocketAddr, model: &str) -> LlmClient {
+        set_call_hook(|record| CALLS.lock().unwrap().push(record.clone()));
+        LlmClient::new(&format!("http://{addr}"), None, model)
+    }
+
+    fn calls_of(model: &str) -> Vec<CallRecord> {
+        CALLS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.model == model)
+            .map(|record| CallRecord {
+                duration: Duration::ZERO,
+                ..record.clone()
+            })
+            .collect()
+    }
+
+    fn call(
+        model: &str,
+        task: &'static str,
+        outcome: &'static str,
+        usage: Option<Usage>,
+    ) -> CallRecord {
+        CallRecord {
+            model: model.to_string(),
+            task,
+            duration: Duration::ZERO,
+            outcome,
+            usage,
+        }
+    }
+
+    const USAGE_11_7: Usage = Usage {
+        prompt_tokens: 11,
+        completion_tokens: 7,
+    };
+
+    fn usage_sse() -> String {
+        content_frame("hello")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n"
+    }
+
+    fn hi() -> [ChatMessage; 1] {
+        [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn a_chat_reports_task_chat_with_its_token_counts() {
+        let reply = r#"{"choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":11,"completion_tokens":7}}"#;
+        let (addr, _server) = an_http_response("200 OK", "application/json", reply).await;
+        let client = client_reporting_as(addr, "model-chat");
+
+        client.chat_at(&hi(), None).await.unwrap();
+
+        assert_eq!(
+            calls_of("model-chat"),
+            [call("model-chat", "chat", "ok", Some(USAGE_11_7))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_drained_tool_stream_reports_task_tools_once_it_ends() {
+        let (addr, _server) = an_http_response("200 OK", "text/event-stream", &usage_sse()).await;
+        let client = client_reporting_as(addr, "model-tools-stream");
+
+        let stream = client
+            .chat_tools_stream_with(&[], None, None)
+            .await
+            .unwrap();
+        assert_eq!(calls_of("model-tools-stream"), []);
+        futures_util::pin_mut!(stream);
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+
+        assert_eq!(
+            calls_of("model-tools-stream"),
+            [call("model-tools-stream", "tools", "ok", Some(USAGE_11_7))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_without_usage_reports_no_token_counts() {
+        let reply = r#"{"choices":[{"message":{"content":"hello"}}]}"#;
+        let (addr, _server) = an_http_response("200 OK", "application/json", reply).await;
+        let client = client_reporting_as(addr, "model-chat-no-usage");
+
+        client.chat_at(&hi(), None).await.unwrap();
+
+        assert_eq!(
+            calls_of("model-chat-no-usage"),
+            [call("model-chat-no-usage", "chat", "ok", None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_tool_stream_reports_cancelled() {
+        let (addr, _server) = an_http_response("200 OK", "text/event-stream", &usage_sse()).await;
+        let client = client_reporting_as(addr, "model-tools-dropped");
+
+        let stream = client
+            .chat_tools_stream_with(&[], None, None)
+            .await
+            .unwrap();
+        drop(stream);
+
+        assert_eq!(
+            calls_of("model-tools-dropped"),
+            [call("model-tools-dropped", "tools", "cancelled", None)]
+        );
     }
 }
